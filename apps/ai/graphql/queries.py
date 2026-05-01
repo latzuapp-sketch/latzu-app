@@ -27,6 +27,7 @@ from apps.ai.graphql.types import (
     LifeAreaGQL,
     PlanHealthGQL,
     RecommendationGQL,
+    SearchResultItemGQL,
     SerendipityNodeGQL,
     SessionHistoryResult,
     StudyContentGQL,
@@ -43,6 +44,146 @@ from apps.ai.services.memory import (
 )
 from core.auth import require_user
 from core.db import run_query
+
+
+# ─── Global search helpers ────────────────────────────────────────────────────
+
+def _snippet(text: str, q: str, max_len: int = 120) -> str:
+    if not text:
+        return ""
+    lo = text.lower()
+    idx = lo.find(q.lower())
+    if idx == -1:
+        return text[:max_len] + ("…" if len(text) > max_len else "")
+    start = max(0, idx - 40)
+    end = min(len(text), start + max_len)
+    snippet = text[start:end]
+    if start > 0:
+        snippet = "…" + snippet
+    if end < len(text):
+        snippet += "…"
+    return snippet
+
+
+async def _search_knowledge(user_id: str, q: str, limit: int) -> list[SearchResultItemGQL]:
+    cypher = """
+    MATCH (n:KnowledgeNode)
+    WHERE (n.user_id = $user_id OR n.user_id IS NULL)
+      AND NOT (n.source_ref STARTS WITH 'curated:')
+      AND (toLower(n.name) CONTAINS $q OR toLower(n.content) CONTAINS $q)
+    RETURN n
+    ORDER BY CASE WHEN toLower(n.name) CONTAINS $q THEN 0 ELSE 1 END, n.name
+    LIMIT $limit
+    """
+    rows = await run_query(cypher, {"user_id": user_id, "q": q, "limit": limit})
+    return [
+        SearchResultItemGQL(
+            id=r["n"].get("id", ""),
+            title=r["n"].get("name", ""),
+            snippet=_snippet(r["n"].get("content", ""), q),
+            result_type="knowledge",
+            url="/knowledge",
+            metadata=json.dumps({"type": r["n"].get("type", ""), "sourceRef": r["n"].get("source_ref")}),
+        )
+        for r in rows
+    ]
+
+
+async def _search_books(q: str, limit: int) -> list[SearchResultItemGQL]:
+    cypher = """
+    MATCH (n:KnowledgeNode)
+    WHERE n.source_ref STARTS WITH 'curated:'
+      AND (toLower(n.name) CONTAINS $q OR toLower(coalesce(n.author,'')) CONTAINS $q)
+    RETURN n
+    ORDER BY CASE WHEN toLower(n.name) CONTAINS $q THEN 0 ELSE 1 END
+    LIMIT $limit
+    """
+    rows = await run_query(cypher, {"q": q, "limit": limit})
+    results = []
+    for r in rows:
+        n = r["n"]
+        book_id = n.get("book_id") or n.get("id", "").replace("book::", "")
+        results.append(SearchResultItemGQL(
+            id=n.get("id", ""),
+            title=n.get("name", ""),
+            snippet=(n.get("summary") or "")[:120],
+            result_type="book",
+            url=f"/library/{book_id}",
+            metadata=json.dumps({"author": n.get("author"), "year": n.get("year"), "category": n.get("category")}),
+        ))
+    return results
+
+
+async def _search_notes(user_id: str, q: str, limit: int) -> list[SearchResultItemGQL]:
+    cypher = """
+    MATCH (d:Deck {user_id: $user_id})-[:CONTAINS]->(f:Flashcard)
+    WHERE (f.archived IS NULL OR f.archived = false)
+      AND (toLower(coalesce(f.front,'')) CONTAINS $q OR toLower(coalesce(f.back,'')) CONTAINS $q)
+    RETURN f
+    ORDER BY CASE WHEN toLower(coalesce(f.front,'')) CONTAINS $q THEN 0 ELSE 1 END
+    LIMIT $limit
+    """
+    rows = await run_query(cypher, {"user_id": user_id, "q": q, "limit": limit})
+    return [
+        SearchResultItemGQL(
+            id=r["f"].get("id", ""),
+            title=(r["f"].get("front") or "")[:80],
+            snippet=_snippet(r["f"].get("back", ""), q, 100),
+            result_type="note",
+            url=f"/notes/{r['f'].get('id', '')}",
+            metadata=json.dumps({"pinned": r["f"].get("pinned", False), "color": r["f"].get("color")}),
+        )
+        for r in rows
+    ]
+
+
+async def _search_plans(q: str, limit: int) -> list[SearchResultItemGQL]:
+    cypher = """
+    MATCH (e:EntityInstance {entity_type: 'ActionPlan'})
+    WHERE toLower(e.properties) CONTAINS $q
+    RETURN e
+    LIMIT $limit
+    """
+    rows = await run_query(cypher, {"q": q, "limit": limit})
+    results = []
+    for r in rows:
+        e = r["e"]
+        try:
+            props = json.loads(e.get("properties", "{}"))
+        except Exception:
+            props = {}
+        title = props.get("title") or props.get("name") or "Plan sin título"
+        results.append(SearchResultItemGQL(
+            id=e.get("id", ""),
+            title=title,
+            snippet=_snippet(props.get("description", ""), q, 100),
+            result_type="plan",
+            url=f"/plans/{e.get('id', '')}",
+            metadata=json.dumps({"status": props.get("status", "")}),
+        ))
+    return results
+
+
+async def _search_chat_sessions(user_id: str, q: str, limit: int) -> list[SearchResultItemGQL]:
+    cypher = """
+    MATCH (s:ChatSession {user_id: $user_id})
+    WHERE toLower(s.title) CONTAINS $q
+    RETURN s
+    ORDER BY s.updated_at DESC
+    LIMIT $limit
+    """
+    rows = await run_query(cypher, {"user_id": user_id, "q": q, "limit": limit})
+    return [
+        SearchResultItemGQL(
+            id=r["s"].get("session_id", ""),
+            title=r["s"].get("title", ""),
+            snippet="",
+            result_type="chat",
+            url="/chat",
+            metadata=json.dumps({"sessionId": r["s"].get("session_id"), "updatedAt": r["s"].get("updated_at")}),
+        )
+        for r in rows
+    ]
 
 
 @strawberry.type
@@ -697,3 +838,35 @@ class Query:
             )
             for h in rows
         ]
+
+    # ─── Global search ────────────────────────────────────────────────────────
+
+    @strawberry.field(
+        description=(
+            "Cross-content global search. Searches knowledge nodes, books, notes, "
+            "ActionPlan entities, and chat sessions in parallel. Returns up to `limit` "
+            "results grouped by type. Minimum query length: 2 characters."
+        )
+    )
+    async def global_search(
+        self,
+        user_id: str,
+        query: str,
+        limit: int = 12,
+    ) -> list[SearchResultItemGQL]:
+        q = query.strip()
+        if len(q) < 2:
+            return []
+
+        per_type = max(2, limit // 3)
+        groups = await asyncio.gather(
+            _search_knowledge(user_id, q, per_type),
+            _search_books(q, per_type),
+            _search_notes(user_id, q, per_type),
+            _search_plans(q, per_type),
+            _search_chat_sessions(user_id, q, 2),
+        )
+        merged: list[SearchResultItemGQL] = []
+        for group in groups:
+            merged.extend(group)
+        return merged[:limit]

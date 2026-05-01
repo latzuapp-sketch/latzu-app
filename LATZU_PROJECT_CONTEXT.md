@@ -733,6 +733,21 @@ Full vision + architecture: `docs/plans/2026-04-30-latzu-intelligence-platform.m
 | Cross-plan conflict detection | detect overloaded simultaneous goals |
 | Plan recovery suggestions | auto-generated micro-plans for derailing plans |
 
+### Phase 6 — Global Search ✅ COMPLETE
+| Item | Status | Notes |
+|---|---|---|
+| `SearchResultItemGQL` type | ✅ Done | `apps/ai/graphql/types.py` |
+| `global_search` query | ✅ Done | 5 parallel Neo4j searches: knowledge, books, notes, plans, chat sessions |
+| `SearchResultItem` TS type | ✅ Done | `src/graphql/types.ts` |
+| `GLOBAL_SEARCH` GQL operation | ✅ Done | `src/graphql/ai/operations.ts` |
+| `useGlobalSearch` hook | ✅ Done | 250ms debounce, localStorage recent items (max 8) |
+| `CommandPalette` component | ✅ Done | `src/components/search/CommandPalette.tsx` — grouped results, keyboard nav |
+| Cmd+K global shortcut | ✅ Done | Layout-level keydown listener, toggles palette |
+| Header search button wired | ✅ Done | Calls `onSearchClick` → opens palette |
+| Keyboard navigation | ✅ Done | ↑↓ navigate, Enter open + add to recents, Esc close |
+| Recent items | ✅ Done | localStorage `latzu:recent_items`, shown when query is empty |
+| Result grouping by type | ✅ Done | knowledge / book / note / plan / chat with icons + colors |
+
 ### Other Pending
 | Item | Notes |
 |---|---|

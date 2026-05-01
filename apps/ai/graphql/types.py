@@ -401,7 +401,20 @@ class LifeAreaGQL:
     node_count: int = 0
 
 
-# ─── Planning Intelligence types ─────────────────────────────────���────────────
+# ─── Global search types ─────────────────────────────────────────────────────
+
+@strawberry.type
+class SearchResultItemGQL:
+    """A single result from the global cross-content search."""
+    id: str
+    title: str
+    snippet: str          # truncated preview of content (~120 chars)
+    result_type: str      # "knowledge" | "book" | "note" | "plan" | "chat"
+    url: str              # frontend route to push to
+    metadata: Optional[str] = None  # JSON: {author, status, type, ...}
+
+
+# ─── Planning Intelligence types ──────────────────────────────────────────────
 
 @strawberry.type
 class PlanHealthGQL:
