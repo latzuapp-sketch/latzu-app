@@ -26,7 +26,6 @@ from typing import Any
 from core.db import run_query, run_write
 from apps.ai.services.llm import generate_json, get_agent_model
 from apps.ai.services.interactions import get_recent_interactions, get_hot_nodes
-from apps.ai.services.agent_bus import get_agent_summaries, post_agent_summary
 
 logger = logging.getLogger(__name__)
 
@@ -78,12 +77,6 @@ Workspaces and pages:
 
 User memory summary:
 {memory_summary}
-
-Books agent insights:
-{books_insights}
-
-Planning agent insights:
-{planning_insights}
 
 Self-observation (past agent actions and outcomes):
 {past_outcomes}
@@ -158,28 +151,15 @@ Available workspaces (id + title + existing page titles):
 Active tasks (with IDs):
 {tasks}
 
-Books agent recommendations:
-{books_recommendations}
-
-Planning agent recommendations:
-{planning_recommendations}
-
 Propose graph actions and focus signals now."""
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────
 
 async def run_reflection_cycle(user_id: str, depth: str = "lightweight") -> None:
-    """Entry point — called by interactions._maybe_trigger_reflection via asyncio.create_task.
-
-    For deep cycles: dispatch all sub-agents first so their insights feed the synthesis.
-    """
+    """Entry point — called by interactions._maybe_trigger_reflection via asyncio.create_task."""
     logger.info("Starting %s reflection for user %s", depth, user_id)
     try:
-        # Deep cycles: run all sub-agents in parallel before synthesis
-        if depth == "deep":
-            await _dispatch_sub_agents(user_id)
-
         context = await build_user_context(user_id, depth=depth)
         world_model, observations = await _synthesize_world_model(user_id, context)
 
@@ -199,16 +179,6 @@ async def run_reflection_cycle(user_id: str, depth: str = "lightweight") -> None
 
         # Goal engine: clarification questions, progress updates, implicit detection
         asyncio.create_task(_run_goal_engine_cycle(user_id, depth))
-
-        # Post organizer's own summary to the bus (self-observation for next cycle)
-        if world_model:
-            obs = observations[:5] if isinstance(observations, list) else []
-            await post_agent_summary("organizer", user_id, obs, [], {
-                "depth": depth,
-                "intents_created": len(intents),
-                "signals_queued": len(signals),
-                "graph_health": world_model.get("graph_health", "unknown"),
-            })
 
         logger.info(
             "%s reflection done for user %s: %d intents, %d signals",
@@ -243,22 +213,6 @@ async def _run_goal_engine_cycle(user_id: str, depth: str) -> None:
         logger.info("Goal engine cycle done for user %s (depth=%s)", user_id, depth)
     except Exception as exc:
         logger.warning("Goal engine cycle error for user %s: %s", user_id, exc)
-
-
-async def _dispatch_sub_agents(user_id: str) -> None:
-    """Run all sub-agents in parallel and let them post to the agent bus."""
-    from apps.ai.services.books_agent import run_books_cycle
-    from apps.ai.services.planning_agent import run_planning_cycle
-
-    try:
-        await asyncio.gather(
-            run_books_cycle(user_id),
-            run_planning_cycle(user_id),
-            return_exceptions=True,
-        )
-        logger.info("Sub-agents completed for user %s", user_id)
-    except Exception as exc:
-        logger.warning("Sub-agent dispatch error for user %s: %s", user_id, exc)
 
 
 # ── Context assembly ──────────────────────────────────────────────────────────
@@ -300,7 +254,6 @@ async def build_user_context(user_id: str, depth: str = "lightweight") -> dict[s
         "notes": [],
         "chat_messages": [],
         "graph_analysis": {},
-        "agent_summaries": {},
         "past_outcomes": [],
     }
 
@@ -316,14 +269,10 @@ async def build_user_context(user_id: str, depth: str = "lightweight") -> dict[s
 
     if depth == "deep":
         graph_task = asyncio.create_task(_read_full_graph_analysis(user_id))
-        bus_task = asyncio.create_task(get_agent_summaries(user_id, max_age_hours=48))
         outcomes_task = asyncio.create_task(_read_past_intent_outcomes(user_id))
 
-        graph_analysis, agent_summaries, past_outcomes = await asyncio.gather(
-            graph_task, bus_task, outcomes_task
-        )
+        graph_analysis, past_outcomes = await asyncio.gather(graph_task, outcomes_task)
         context["graph_analysis"] = graph_analysis
-        context["agent_summaries"] = agent_summaries
         context["past_outcomes"] = past_outcomes
 
     return context
@@ -618,10 +567,6 @@ async def _synthesize_world_model(
     depth = context.get("depth", "lightweight")
     hours = 48 if depth == "lightweight" else 168
 
-    agent_summaries = context.get("agent_summaries", {})
-    books_data = agent_summaries.get("books", {})
-    planning_data = agent_summaries.get("planning", {})
-
     prompt = _WORLD_MODEL_PROMPT.format(
         existing_model=json.dumps(context["user_model"], ensure_ascii=False, indent=2),
         hours=hours,
@@ -639,8 +584,6 @@ async def _synthesize_world_model(
         graph_analysis=json.dumps(context.get("graph_analysis", {}), ensure_ascii=False, indent=2),
         workspaces=json.dumps(context["workspaces"][:15], ensure_ascii=False, indent=2),
         memory_summary=context["memory_summary"] or "No summary available.",
-        books_insights=json.dumps(books_data.get("insights", []), ensure_ascii=False),
-        planning_insights=json.dumps(planning_data.get("insights", []), ensure_ascii=False),
         past_outcomes=json.dumps(context.get("past_outcomes", [])[:20], ensure_ascii=False, indent=2),
     )
 
@@ -675,10 +618,6 @@ async def _synthesize_actions(
         for w in context["workspaces"] if w.get("id")
     ]
 
-    agent_summaries = context.get("agent_summaries", {})
-    books_recs = agent_summaries.get("books", {}).get("recommendations", [])
-    planning_recs = agent_summaries.get("planning", {}).get("recommendations", [])
-
     # Add graph analysis node IDs to available pool
     graph_hub_ids = [n.get("id", "") for n in context.get("graph_analysis", {}).get("hub_nodes", []) if n.get("id")]
     graph_orphan_ids = [n.get("id", "") for n in context.get("graph_analysis", {}).get("orphan_nodes", []) if n.get("id")]
@@ -691,8 +630,6 @@ async def _synthesize_actions(
         available_node_ids=json.dumps(all_node_ids, ensure_ascii=False),
         available_workspaces=json.dumps(workspaces_with_pages, ensure_ascii=False, indent=2),
         tasks=json.dumps(context["tasks"][:15], ensure_ascii=False, indent=2),
-        books_recommendations=json.dumps(books_recs[:5], ensure_ascii=False, indent=2),
-        planning_recommendations=json.dumps(planning_recs[:5], ensure_ascii=False, indent=2),
     )
 
     try:
