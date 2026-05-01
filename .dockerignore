@@ -1,0 +1,14 @@
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+.env
+.env.*
+!.env.template
+.git/
+.claude/
+tests/
+docs/
+latzu-platform/
+*.md

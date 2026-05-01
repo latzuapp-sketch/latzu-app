@@ -1,0 +1,15 @@
+.gcloudignore
+.git/
+google-cloud-sdk/
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+.env
+.env.*
+!.env.template
+.claude/
+tests/
+docs/
+latzu-platform/

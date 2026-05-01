@@ -1,0 +1,900 @@
+"""GraphQL Mutation resolvers for the AI Service."""
+
+import re
+from typing import Optional
+
+import strawberry
+from strawberry.types import Info
+
+from apps.ai.graphql.types import (
+    AgentActionGQL,
+    DeckGQL,
+    DeleteResult,
+    ExtractionResult,
+    FlashcardGQL,
+    IntentActionResult,
+    KnowledgeNodeGQL,
+    PersonalizationResult,
+    QuickCaptureResultGQL,
+    RecommendationGQL,
+    RecordInteractionResult,
+    RecordOutcomeResult,
+    SendMessageResult,
+    StudyContentGQL,
+    StudyNotificationGQL,
+    UserMemoryGQL,
+    YouTubeResult,
+)
+from apps.ai.models.extraction import ContentType, ExtractionRequest
+from apps.ai.services import chat as chat_service
+from apps.ai.services.extraction import extract_and_save
+from apps.ai.services.memory import (
+    get_recommendations,
+    get_user_memory,
+    record_node_interaction,
+    update_user_memory_from_session,
+)
+from apps.ai.services.youtube import process_youtube_url
+from core.auth import require_user
+from core.db import run_query, run_write
+
+
+async def _assert_deck_owner(user_id: str, deck_id: str) -> None:
+    rows = await run_query(
+        "MATCH (d:Deck {id: $id}) RETURN d.user_id AS uid",
+        {"id": deck_id},
+    )
+    if not rows:
+        raise ValueError(f"Deck not found")
+    if rows[0].get("uid") != user_id:
+        raise PermissionError("Not authorized to access this deck")
+
+
+async def _assert_card_owner(user_id: str, card_id: str) -> None:
+    rows = await run_query(
+        "MATCH (d:Deck)-[:CONTAINS]->(f:Flashcard {id: $id}) RETURN d.user_id AS uid",
+        {"id": card_id},
+    )
+    if not rows:
+        raise ValueError(f"Card not found")
+    if rows[0].get("uid") != user_id:
+        raise PermissionError("Not authorized to access this card")
+
+
+def _parse_video_id(url: str) -> Optional[str]:
+    match = re.search(r"(?:v=|/v/|youtu\.be/|/embed/)([A-Za-z0-9_-]{11})", url)
+    return match.group(1) if match else None
+
+
+# ─── Input types ──────────────────────────────────────────────────────────────
+
+@strawberry.input
+class UserProfileInput:
+    """Minimal user profile passed from the frontend session."""
+    user_id: str
+    profile_type: Optional[str] = None
+    experience: Optional[str] = None
+    name: Optional[str] = None
+    goals: Optional[list[str]] = None
+    interests: Optional[list[str]] = None
+
+
+@strawberry.input
+class AttachmentInput:
+    """A file or link attached to a chat message."""
+    type: str                   # "image" | "pdf" | "link"
+    data: str                   # base64 data-URI for files; raw URL for links
+    mime_type: Optional[str] = None   # e.g. "image/jpeg", "application/pdf"
+    name: Optional[str] = None        # original filename
+
+
+@strawberry.input
+class SendMessageInput:
+    message: str
+    session_id: Optional[str] = None
+    use_rag: bool = True
+    user_profile: Optional[UserProfileInput] = None
+    attachments: Optional[list[AttachmentInput]] = None
+    content_generation: bool = False  # True → use content_model_name (quizzes, lessons, etc.)
+
+
+@strawberry.input
+class ExtractTextInput:
+    text: str
+    source_ref: str = ""
+    hint: Optional[str] = strawberry.field(
+        default=None,
+        description="Force a strategy: narrative | informative | universal",
+    )
+    user_id: Optional[str] = None
+    visibility: str = "private"  # "private" | "public"
+
+
+@strawberry.input
+class UpdateKnowledgeNodeInput:
+    name: Optional[str] = None
+    content: Optional[str] = None
+
+
+@strawberry.input
+class RewriteContentInput:
+    """Ask the AI to rewrite a KnowledgeNode's content following an instruction.
+
+    Modes are preset shortcuts (improve, summarize, expand, simplify).
+    Pass `instruction` with a free-form prompt for anything custom.
+    Either `mode` or `instruction` (or both) must be provided.
+    """
+    node_id: str
+    instruction: Optional[str] = None
+    mode: Optional[str] = None  # "improve" | "summarize" | "expand" | "simplify" | "custom"
+
+
+@strawberry.type
+class RewriteContentResult:
+    node_id: str
+    original: str
+    rewritten: str
+
+
+@strawberry.input
+class PersonalizeUserInput:
+    """Onboarding data used to create the initial workspace structure for a new user."""
+    profile_type: str
+    experience: Optional[str] = None
+    learning_style: Optional[str] = None
+    interests: Optional[list[str]] = None
+    goals: Optional[list[str]] = None
+    # estudiante fields
+    university: Optional[str] = None
+    career: Optional[str] = None
+    semester: Optional[str] = None
+    country: Optional[str] = None
+    # aprendiz fields
+    study_focus: Optional[str] = None
+
+
+@strawberry.input
+class RecordInteractionInput:
+    user_id: str
+    node_id: str
+    interaction_type: str = "viewed"  # "viewed" | "saved" | "dismissed"
+
+
+@strawberry.input
+class StudyOutcomeInput:
+    task_id: str
+    outcome_type: str              # quiz | flashcard | reading | practice
+    score_correct: Optional[int] = None
+    score_total: Optional[int] = None
+    cards_reviewed: Optional[int] = None
+    duration_minutes: Optional[float] = None
+    notes: Optional[str] = None
+
+
+@strawberry.input
+class StudyAgentInput:
+    message: str
+    session_id: Optional[str] = None
+    user_profile: Optional[UserProfileInput] = None
+
+
+@strawberry.type
+class Mutation:
+    # ─── Chat ─────────────────────────────────────────────────────────────────
+
+    @strawberry.mutation(
+        description=(
+            "Send a message. Creates a new session if session_id is omitted. "
+            "Pass user_profile for personalisation metadata (name, goals, interests). "
+            "The user_id is always taken from the authenticated token."
+        )
+    )
+    async def send_message(self, input: SendMessageInput, info: Info) -> SendMessageResult:
+        # user_id comes from the verified JWT — never trust the client's user_profile.user_id
+        current_user = require_user(info)
+        user_id: str = current_user.user_id
+        user_profile: Optional[dict] = None
+
+        if input.user_profile:
+            up = input.user_profile
+            user_profile = {
+                "user_id": user_id,  # always use the token's user_id
+                "name": up.name or "",
+                "profile_type": up.profile_type or "",
+                "experience": up.experience or "",
+                "goals": up.goals or [],
+                "interests": up.interests or [],
+            }
+
+        attachments = [
+            {"type": a.type, "data": a.data, "mime_type": a.mime_type, "name": a.name}
+            for a in input.attachments
+        ] if input.attachments else None
+
+        result = await chat_service.send_message(
+            user_message=input.message,
+            session_id=input.session_id,
+            use_rag=input.use_rag,
+            user_id=user_id,
+            user_profile=user_profile,
+            attachments=attachments,
+            content_generation=input.content_generation,
+        )
+        return SendMessageResult(
+            session_id=result.session_id,
+            reply=result.reply,
+            sources=result.sources,
+            actions=[
+                AgentActionGQL(
+                    tool_name=a.tool_name,
+                    args=a.args,
+                    result=a.result,
+                    status=a.status,
+                )
+                for a in result.actions
+            ],
+            quick_replies=result.quick_replies,
+        )
+
+    @strawberry.mutation(description="Delete a chat session and all its messages")
+    async def delete_chat_session(self, session_id: str) -> DeleteResult:
+        await chat_service.delete_session(session_id)
+        return DeleteResult(success=True, message=f"Session '{session_id}' deleted.")
+
+    # ─── Knowledge extraction ──────────────────────────────────────────────────
+
+    @strawberry.mutation(
+        description=(
+            "Extract a knowledge graph from text and save to Neo4j. "
+            "Pass user_id to scope nodes to a specific user (private by default). "
+            "Set visibility='public' to share nodes with all users in RAG."
+        )
+    )
+    async def extract_text(self, input: ExtractTextInput, info: Info) -> ExtractionResult:
+        hint: Optional[ContentType] = None
+        if input.hint:
+            try:
+                hint = ContentType(input.hint.lower())
+            except ValueError:
+                raise ValueError(
+                    f"Invalid hint '{input.hint}'. Use: narrative | informative | universal"
+                )
+
+        # user_id always from token — ignore any user_id in the input payload
+        user_id = require_user(info).user_id
+
+        result = await extract_and_save(
+            ExtractionRequest(
+                text=input.text,
+                source_ref=input.source_ref,
+                hint=hint,
+            ),
+            user_id=user_id,
+            visibility=input.visibility,
+        )
+        return ExtractionResult(
+            content_type=result.content_type,
+            nodes_created=result.nodes_created,
+            relationships_created=result.relationships_created,
+            summary=result.summary,
+            source_ref=result.source_ref,
+        )
+
+    # ─── YouTube ──────────────────────────────────────────────────────────────
+
+    @strawberry.mutation(
+        description="Fetch a YouTube transcript and extract its knowledge graph into Neo4j."
+    )
+    async def process_youtube(
+        self,
+        url: str,
+        info: Info,
+        visibility: str = "private",
+    ) -> YouTubeResult:
+        video_id = _parse_video_id(url)
+        if not video_id:
+            raise ValueError(f"Could not extract a video ID from URL: {url}")
+
+        user_id = require_user(info).user_id
+
+        try:
+            result = await process_youtube_url(url, user_id=user_id, visibility=visibility)
+        except ValueError as exc:
+            raise ValueError(str(exc)) from exc
+
+        return YouTubeResult(
+            video_id=video_id,
+            content_type=result.content_type,
+            nodes_created=result.nodes_created,
+            relationships_created=result.relationships_created,
+            summary=result.summary,
+        )
+
+    # ─── Biblioteca / Knowledge node management ────────────────────────────────
+
+    @strawberry.mutation(description="Delete a KnowledgeNode and all its relationships")
+    async def delete_knowledge_node(self, id: str) -> DeleteResult:
+        rows = await run_query(
+            "MATCH (n:KnowledgeNode {id: $id}) RETURN n.name AS name",
+            {"id": id},
+        )
+        if not rows:
+            return DeleteResult(success=False, message=f"Node '{id}' not found.")
+
+        await run_write(
+            "MATCH (n:KnowledgeNode {id: $id}) DETACH DELETE n",
+            {"id": id},
+        )
+        name = rows[0].get("name", id)
+        return DeleteResult(success=True, message=f"Node '{name}' deleted.")
+
+    @strawberry.mutation(
+        description="Update the name and/or content of a KnowledgeNode"
+    )
+    async def update_knowledge_node(
+        self, id: str, input: UpdateKnowledgeNodeInput
+    ) -> Optional[KnowledgeNodeGQL]:
+        rows = await run_query(
+            "MATCH (n:KnowledgeNode {id: $id}) RETURN n",
+            {"id": id},
+        )
+        if not rows:
+            return None
+
+        await run_write(
+            """
+            MATCH (n:KnowledgeNode {id: $id})
+            SET n.name    = COALESCE($name, n.name),
+                n.content = COALESCE($content, n.content)
+            """,
+            {
+                "id": id,
+                "name": input.name,
+                "content": input.content,
+            },
+        )
+
+        updated = await run_query(
+            "MATCH (n:KnowledgeNode {id: $id}) RETURN n",
+            {"id": id},
+        )
+        if not updated:
+            return None
+        n = updated[0]["n"]
+        return KnowledgeNodeGQL(
+            id=n["id"],
+            name=n["name"],
+            type=n["type"],
+            content=n.get("content", ""),
+            source_ref=n.get("source_ref"),
+        )
+
+    @strawberry.mutation(
+        description=(
+            "Ask Gemini to rewrite a KnowledgeNode's content following an instruction. "
+            "Does NOT persist — returns the rewritten text so the UI can preview it."
+        )
+    )
+    async def rewrite_knowledge_content(
+        self, input: RewriteContentInput
+    ) -> Optional[RewriteContentResult]:
+        from apps.ai.services import gemini
+
+        rows = await run_query(
+            "MATCH (n:KnowledgeNode {id: $id}) RETURN n",
+            {"id": input.node_id},
+        )
+        if not rows:
+            return None
+        node = rows[0]["n"]
+        current = node.get("content", "") or ""
+        name = node.get("name", "")
+        node_type = node.get("type", "")
+
+        # Preset instructions mirror Notion's AI shortcuts
+        PRESETS = {
+            "improve":   "Mejora la redacción: claridad, concisión y fluidez. Mantén el idioma, el tono y TODA la información original.",
+            "summarize": "Resume el contenido en los puntos esenciales, sin perder datos clave. Usa viñetas si ayuda.",
+            "expand":    "Expande el contenido añadiendo detalles, ejemplos, contexto y matices útiles. Mantén la coherencia con el título.",
+            "simplify":  "Simplifica el lenguaje para que sea accesible a alguien sin experiencia. Evita jerga innecesaria.",
+            "fix":       "Corrige ortografía, gramática y puntuación. No cambies el significado ni el estilo.",
+            "translate_en": "Traduce el contenido al inglés conservando el formato markdown y el sentido original.",
+        }
+
+        parts: list[str] = []
+        if input.mode and input.mode in PRESETS:
+            parts.append(PRESETS[input.mode])
+        if input.instruction:
+            parts.append(input.instruction.strip())
+        if not parts:
+            raise ValueError("Provide `mode` (improve|summarize|expand|simplify|fix|translate_en) or `instruction`.")
+
+        merged_instruction = "\n".join(parts)
+
+        system = (
+            "Eres un editor experto. Reescribes contenido siguiendo instrucciones precisas del usuario. "
+            "Respondes ÚNICAMENTE con el contenido reescrito en markdown, sin preámbulos, "
+            "sin disculpas, sin explicaciones y sin comentarios meta. "
+            "Conservas el idioma original salvo que el usuario pida traducirlo."
+        )
+
+        prompt = (
+            f"TIPO DE ENTIDAD: {node_type}\n"
+            f"NOMBRE: {name}\n\n"
+            f"INSTRUCCIÓN:\n{merged_instruction}\n\n"
+            f"CONTENIDO ACTUAL:\n{current or '(vacío)'}\n\n"
+            "Reescribe el contenido. Devuelve SOLO el resultado."
+        )
+
+        rewritten_raw = await gemini.generate(
+            prompt,
+            system_instruction=system,
+            temperature=0.5,
+        )
+
+        # Strip any accidental markdown fences Gemini may add
+        rewritten = rewritten_raw.strip()
+        if rewritten.startswith("```"):
+            # remove first fence line and trailing fence
+            lines = rewritten.splitlines()
+            if lines and lines[0].startswith("```"):
+                lines = lines[1:]
+            if lines and lines[-1].strip() == "```":
+                lines = lines[:-1]
+            rewritten = "\n".join(lines).strip()
+
+        return RewriteContentResult(
+            node_id=input.node_id,
+            original=current,
+            rewritten=rewritten,
+        )
+
+    # ─── URL scraping ─────────────────────────────────────────────────────────
+
+    @strawberry.mutation(
+        description="Fetch a webpage, strip HTML, extract knowledge graph into Neo4j."
+    )
+    async def scrape_url(
+        self,
+        url: str,
+        info: Info,
+        source_ref: str = "",
+        visibility: str = "private",
+    ) -> ExtractionResult:
+        import re
+        import httpx
+
+        async with httpx.AsyncClient(timeout=20, follow_redirects=True) as client:
+            resp = await client.get(url, headers={"User-Agent": "Mozilla/5.0 (compatible; Latzu/1.0)"})
+            resp.raise_for_status()
+            html = resp.text
+
+        # Strip scripts, styles, then all tags
+        html = re.sub(r"<(script|style|nav|footer|header|aside)[^>]*>.*?</\1>", "", html, flags=re.DOTALL | re.IGNORECASE)
+        text = re.sub(r"<[^>]+>", " ", html)
+        text = re.sub(r"&[a-z]+;", " ", text)
+        text = re.sub(r"\s{2,}", " ", text).strip()
+        text = text[:12000]
+
+        if len(text) < 60:
+            raise ValueError("No se pudo extraer contenido útil de la URL.")
+
+        user_id = require_user(info).user_id
+        ref = source_ref or url
+
+        result = await extract_and_save(
+            ExtractionRequest(text=text, source_ref=ref),
+            user_id=user_id,
+            visibility=visibility,
+        )
+        return ExtractionResult(
+            content_type=result.content_type,
+            nodes_created=result.nodes_created,
+            relationships_created=result.relationships_created,
+            summary=result.summary,
+            source_ref=result.source_ref,
+        )
+
+    # ─── Personalisation ──────────────────────────────────────────────────────
+
+    @strawberry.mutation(
+        description=(
+            "Analyze a new user's onboarding data and create their initial workspace "
+            "structure + knowledge graph nodes. Called once, right after onboarding."
+        )
+    )
+    async def personalize_user(
+        self, input: PersonalizeUserInput, info: Info
+    ) -> PersonalizationResult:
+        from apps.ai.services.personalization import personalize_user as _personalize
+
+        user_id = require_user(info).user_id
+        onboarding_data = {
+            "profileType":    input.profile_type,
+            "experience":     input.experience,
+            "learningStyle":  input.learning_style,
+            "interests":      input.interests or [],
+            "goals":          input.goals or [],
+            "university":     input.university,
+            "career":         input.career,
+            "semester":       input.semester,
+            "country":        input.country,
+            "studyFocus":     input.study_focus,
+        }
+
+        result = await _personalize(user_id=user_id, onboarding_data=onboarding_data)
+        return PersonalizationResult(
+            workspaces_created=result["workspaces_created"],
+            pages_created=result["pages_created"],
+            knowledge_nodes_created=result["knowledge_nodes_created"],
+            message=result["message"],
+        )
+
+    @strawberry.mutation(
+        description="Record a user interaction with a KnowledgeNode (viewed, saved, dismissed)"
+    )
+    async def record_interaction(self, input: RecordInteractionInput, info: Info) -> DeleteResult:
+        user_id = require_user(info).user_id
+        try:
+            await record_node_interaction(
+                user_id=user_id,
+                node_id=input.node_id,
+                interaction_type=input.interaction_type,
+            )
+            return DeleteResult(success=True, message="Interaction recorded.")
+        except Exception as exc:
+            return DeleteResult(success=False, message=str(exc))
+
+    @strawberry.mutation(
+        description="Manually trigger a user memory refresh from their recent sessions"
+    )
+    async def refresh_user_memory(
+        self,
+        user_profile: UserProfileInput,
+        info: Info,
+    ) -> Optional[UserMemoryGQL]:
+        """Force-refresh the user's AI memory by summarising their last 5 sessions."""
+        user_id = require_user(info).user_id
+        # Fetch last 5 sessions for this user
+        sessions = await chat_service.list_sessions(user_id=user_id)
+        all_messages: list[dict] = []
+
+        for session in sessions[:5]:
+            msgs = await chat_service.get_session_history(session["session_id"])
+            all_messages.extend(
+                {"role": m.role, "content": m.content} for m in msgs
+            )
+
+        if all_messages:
+            profile_dict = {
+                "user_id": user_profile.user_id,
+                "name": user_profile.name or "",
+                "profile_type": user_profile.profile_type or "",
+                "experience": user_profile.experience or "",
+                "goals": user_profile.goals or [],
+                "interests": user_profile.interests or [],
+            }
+            await update_user_memory_from_session(user_id, all_messages, profile_dict)
+
+        memory = await get_user_memory(user_id)
+        if not memory["summary"] and not memory["interests"]:
+            return None
+
+        return UserMemoryGQL(
+            user_id=user_id,
+            summary=memory["summary"],
+            interests=memory["interests"],
+            knowledge_gaps=memory["knowledge_gaps"],
+            learning_style=memory["learning_style"],
+            session_count=memory["session_count"],
+            message_count=memory["message_count"],
+        )
+
+    # ─── Spaced Repetition ────────────────────────────────────────────────────
+
+    @strawberry.mutation(description="Create a new flashcard deck")
+    async def create_deck(
+        self,
+        info: Info,
+        name: str,
+        description: str = "",
+        color: str = "teal",
+    ) -> DeckGQL:
+        from apps.ai.services.srs import create_deck
+        user_id = require_user(info).user_id
+        d = await create_deck(user_id, name, description, color)
+        return DeckGQL(**d)
+
+    @strawberry.mutation(description="Delete a deck and all its cards")
+    async def delete_deck(self, info: Info, deck_id: str) -> DeleteResult:
+        from apps.ai.services.srs import delete_deck
+        user_id = require_user(info).user_id
+        await _assert_deck_owner(user_id, deck_id)
+        await delete_deck(deck_id, user_id)
+        return DeleteResult(success=True, deleted_id=deck_id)
+
+    @strawberry.mutation(description="Add a flashcard to a deck")
+    async def create_flashcard(
+        self,
+        info: Info,
+        deck_id: str,
+        front: str,
+        back: str,
+        source_node_id: Optional[str] = None,
+    ) -> FlashcardGQL:
+        from apps.ai.services.srs import create_flashcard
+        user_id = require_user(info).user_id
+        await _assert_deck_owner(user_id, deck_id)
+        c = await create_flashcard(deck_id, front, back, source_node_id)
+        return FlashcardGQL(**c)
+
+    @strawberry.mutation(description="Update note metadata (color, pin, archive, content, checklist)")
+    async def update_note(
+        self,
+        info: Info,
+        card_id: str,
+        color: Optional[str] = None,
+        pinned: Optional[bool] = None,
+        archived: Optional[bool] = None,
+        is_checklist: Optional[bool] = None,
+        front: Optional[str] = None,
+        back: Optional[str] = None,
+        labels: Optional[str] = None,
+    ) -> FlashcardGQL:
+        from apps.ai.services.srs import update_note_metadata
+        user_id = require_user(info).user_id
+        await _assert_card_owner(user_id, card_id)
+        c = await update_note_metadata(
+            card_id, color=color, pinned=pinned, archived=archived,
+            is_checklist=is_checklist, front=front, back=back, labels=labels,
+        )
+        return FlashcardGQL(**c)
+
+    @strawberry.mutation(description="Delete a flashcard")
+    async def delete_flashcard(self, info: Info, card_id: str) -> DeleteResult:
+        from apps.ai.services.srs import delete_flashcard
+        user_id = require_user(info).user_id
+        await _assert_card_owner(user_id, card_id)
+        await delete_flashcard(card_id)
+        return DeleteResult(success=True, deleted_id=card_id)
+
+    @strawberry.mutation(description="Submit a review for a card (quality 1=Again 2=Hard 3=Good 4=Easy)")
+    async def review_card(self, info: Info, card_id: str, quality: int) -> FlashcardGQL:
+        from apps.ai.services.srs import review_card
+        user_id = require_user(info).user_id
+        await _assert_card_owner(user_id, card_id)
+        c = await review_card(card_id, quality)
+        return FlashcardGQL(**c)
+
+    @strawberry.mutation(description="AI-generate flashcards from a KnowledgeNode")
+    async def generate_flashcards_from_node(
+        self,
+        info: Info,
+        node_id: str,
+        deck_id: str,
+        count: int = 5,
+    ) -> list[FlashcardGQL]:
+        from apps.ai.services.srs import generate_cards_from_node
+        user_id = require_user(info).user_id
+        await _assert_deck_owner(user_id, deck_id)
+        cards = await generate_cards_from_node(node_id, deck_id, count)
+        return [FlashcardGQL(**c) for c in cards]
+
+    # ─── Study Agent ──────────────────────────────────────────────────────────
+
+    @strawberry.mutation(description="Send a message to the specialized iterative study plan agent")
+    async def study_agent_message(
+        self,
+        input: StudyAgentInput,
+        info: Info,
+    ) -> SendMessageResult:
+        from apps.ai.services.study_agent import send_study_message
+        current_user = require_user(info)
+        user_id: str = current_user.user_id
+        user_profile: Optional[dict] = None
+        if input.user_profile:
+            up = input.user_profile
+            user_profile = {
+                "user_id": user_id,
+                "name": up.name or "",
+                "profile_type": up.profile_type or "",
+                "experience": up.experience or "",
+                "goals": up.goals or [],
+                "interests": up.interests or [],
+            }
+        result = await send_study_message(
+            user_message=input.message,
+            session_id=input.session_id,
+            user_id=user_id,
+            user_profile=user_profile,
+        )
+        return SendMessageResult(
+            session_id=result.session_id,
+            reply=result.reply,
+            sources=result.sources,
+            actions=[
+                AgentActionGQL(
+                    tool_name=a.tool_name,
+                    args=a.args,
+                    result=a.result,
+                    status=a.status,
+                )
+                for a in result.actions
+            ],
+            quick_replies=result.quick_replies,
+        )
+
+    @strawberry.mutation(description="Generate and persist content for a task. Returns cached content if already generated (idempotent).")
+    async def generate_task_content(
+        self,
+        task_id: str,
+        force_regenerate: bool = False,
+        info: Info = strawberry.UNSET,
+    ) -> StudyContentGQL:
+        from apps.ai.services.study_content import generate_content_for_task, get_content
+        current_user = require_user(info)
+        user_id: str = current_user.user_id
+
+        result = await generate_content_for_task(
+            task_id=task_id,
+            user_id=user_id,
+            force_regenerate=force_regenerate,
+        )
+        if result.get("error"):
+            # Return whatever is stored even on error
+            stored = await get_content(task_id)
+            if stored:
+                return StudyContentGQL(
+                    task_id=stored["task_id"],
+                    content_type=stored["content_type"],
+                    content=stored["content"],
+                    based_on_outcome=stored.get("based_on_outcome"),
+                    generated_at=stored["generated_at"],
+                )
+        stored = await get_content(task_id)
+        if stored:
+            return StudyContentGQL(
+                task_id=stored["task_id"],
+                content_type=stored["content_type"],
+                content=stored["content"],
+                based_on_outcome=stored.get("based_on_outcome"),
+                generated_at=stored.get("generated_at", ""),
+            )
+        # Fallback empty shell
+        from datetime import UTC, datetime
+        return StudyContentGQL(
+            task_id=task_id,
+            content_type="lesson",
+            content={},
+            generated_at=datetime.now(UTC).isoformat(),
+        )
+
+    @strawberry.mutation(description="Record the outcome of a completed study session (quiz score, flashcard count, etc.)")
+    async def record_study_outcome(
+        self,
+        input: StudyOutcomeInput,
+        info: Info,
+    ) -> RecordOutcomeResult:
+        import asyncio
+        from apps.ai.services.study_outcomes import record_outcome
+        from apps.ai.services.study_content import generate_next_task_content
+        user_id = require_user(info).user_id
+        data: dict = {}
+        if input.outcome_type == "quiz" and input.score_correct is not None and input.score_total:
+            data = {
+                "score_correct": input.score_correct,
+                "score_total": input.score_total,
+                "score_pct": round((input.score_correct / input.score_total) * 100),
+            }
+        elif input.outcome_type == "flashcard" and input.cards_reviewed is not None:
+            data = {"cards_reviewed": input.cards_reviewed}
+        if input.duration_minutes is not None:
+            data["duration_minutes"] = input.duration_minutes
+        if input.notes:
+            data["notes"] = input.notes
+        outcome_id = await record_outcome(user_id, input.task_id, input.outcome_type, data)
+        # Background: generate content for the next task in the plan, adapted to this outcome
+        asyncio.create_task(
+            generate_next_task_content(
+                user_id=user_id,
+                completed_task_id=input.task_id,
+                outcome_type=input.outcome_type,
+                outcome_data=data,
+                outcome_id=outcome_id,
+            )
+        )
+        return RecordOutcomeResult(outcome_id=outcome_id, recorded=True)
+
+    @strawberry.mutation(description="Mark all study notifications as read")
+    async def mark_notifications_read(self, info: Info) -> DeleteResult:
+        from apps.ai.services.study_notifications import mark_all_read
+        user_id = require_user(info).user_id
+        count = await mark_all_read(user_id)
+        return DeleteResult(success=True, message=f"{count} notifications marked read")
+
+    # ─── Quick Capture ────────────────────────────────────────────────────────
+
+    @strawberry.mutation(description="Quick-capture a thought — AI classifies and routes it")
+    async def quick_capture(self, info: Info, text: str) -> QuickCaptureResultGQL:
+        from apps.ai.services.briefing import quick_capture_and_route
+        user_id = require_user(info).user_id
+        result = await quick_capture_and_route(user_id, text)
+        return QuickCaptureResultGQL(
+            type=result["type"],
+            saved=result["saved"],
+            summary=result["summary"],
+            raw_title=result.get("raw_title"),
+            raw_content=result.get("raw_content"),
+            priority=result.get("priority"),
+            due_hint=result.get("due_hint"),
+        )
+
+    # ─── Organizer agent ──────────────────────────────────────────────────────
+
+    @strawberry.mutation(description="Record a user interaction event and update heat scores")
+    async def track_interaction(
+        self,
+        info: Info,
+        event_type: str,
+        target_id: Optional[str] = None,
+        target_type: Optional[str] = None,
+        workspace_id: Optional[str] = None,
+        duration_ms: Optional[int] = None,
+    ) -> RecordInteractionResult:
+        from apps.ai.services.interactions import record_interaction
+        user_id = require_user(info).user_id
+        event_id = await record_interaction(
+            user_id=user_id,
+            event_type=event_type,
+            target_id=target_id,
+            target_type=target_type,
+            workspace_id=workspace_id,
+            source="user",
+            duration_ms=duration_ms,
+        )
+        return RecordInteractionResult(event_id=event_id, recorded=True)
+
+    @strawberry.mutation(description="Approve a pending AgentIntent and immediately execute it")
+    async def approve_intent(self, info: Info, intent_id: str) -> IntentActionResult:
+        from apps.ai.services.organizer import approve_intent as _approve
+        user_id = require_user(info).user_id
+        success = await _approve(intent_id, user_id)
+        return IntentActionResult(intent_id=intent_id, success=success)
+
+    @strawberry.mutation(description="Dismiss a pending AgentIntent without executing it")
+    async def dismiss_intent(self, info: Info, intent_id: str) -> IntentActionResult:
+        from apps.ai.services.organizer import dismiss_intent as _dismiss
+        user_id = require_user(info).user_id
+        success = await _dismiss(intent_id, user_id)
+        return IntentActionResult(intent_id=intent_id, success=success)
+
+    @strawberry.mutation(description="Manually trigger a reflection cycle for the current user")
+    async def trigger_reflection(self, info: Info) -> DeleteResult:
+        import asyncio
+        from apps.ai.services.organizer import run_reflection_cycle
+        user_id = require_user(info).user_id
+        asyncio.create_task(run_reflection_cycle(user_id, depth="lightweight"))
+        return DeleteResult(success=True, message="Lightweight reflection cycle queued.")
+
+    @strawberry.mutation(description="Trigger a full deep reflection cycle (reads all notes, chats, tasks)")
+    async def trigger_deep_reflection(self, info: Info) -> DeleteResult:
+        import asyncio
+        from apps.ai.services.organizer import run_reflection_cycle
+        user_id = require_user(info).user_id
+        asyncio.create_task(run_reflection_cycle(user_id, depth="deep"))
+        return DeleteResult(success=True, message="Deep reflection cycle queued.")
+
+    @strawberry.mutation(description="Dismiss a FocusSignal notification")
+    async def dismiss_focus_signal(self, info: Info, signal_id: str) -> IntentActionResult:
+        from apps.ai.services.organizer import dismiss_focus_signal as _dismiss
+        user_id = require_user(info).user_id
+        success = await _dismiss(signal_id, user_id)
+        return IntentActionResult(intent_id=signal_id, success=success)
+
+    @strawberry.mutation(description="Force-recompute health metrics for a specific plan")
+    async def refresh_plan_health(self, info: Info, plan_id: str) -> DeleteResult:
+        from apps.ai.services.plan_health import compute_plan_health
+        result = await compute_plan_health(plan_id)
+        if not result:
+            return DeleteResult(success=False, message="Plan not found.")
+        return DeleteResult(success=True, message=f"Plan health refreshed: {result['status']}")

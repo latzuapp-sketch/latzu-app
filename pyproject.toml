@@ -1,0 +1,73 @@
+[tool.poetry]
+name = "latzu"
+version = "2.0.0"
+description = "Multi-modal AI platform for knowledge extraction and intelligent interaction"
+authors = ["Latzu Team"]
+readme = "README.md"
+packages = [
+    { include = "apps" },
+    { include = "core" },
+]
+
+[tool.poetry.dependencies]
+python = ">=3.12,<3.14"
+
+# Web framework
+fastapi = "^0.115.0"
+uvicorn = { version = "^0.32.0", extras = ["standard"] }
+
+# GraphQL
+strawberry-graphql = { version = "^0.312.0", extras = ["fastapi"] }
+
+# Configuration
+pydantic-settings = "^2.6.0"
+
+# Database
+neo4j = "^5.26.0"
+
+# AI - Google Gemini
+google-genai = "^1.73.1"
+google-cloud-aiplatform = "^1.71.0"
+
+# YouTube transcription
+youtube-transcript-api = "^0.6.3"
+yt-dlp = "^2024.11.18"
+
+# Utilities
+httpx = "^0.28.0"
+python-multipart = "^0.0.12"
+python-socketio = "^5.16.1"
+pyjwt = "^2.12.1"
+bcrypt = "^5.0.0"
+openai = "^2.32.0"
+stripe = "^12.0.0"
+langsmith = "^0.7.36"
+pypdf = "^5.0.0"
+
+[tool.poetry.group.dev.dependencies]
+pytest = "^8.3.0"
+pytest-asyncio = "^0.24.0"
+pytest-httpx = "^0.35.0"
+ruff = "^0.8.0"
+mypy = "^1.13.0"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+
+[tool.mypy]
+python_version = "3.12"
+packages = ["apps", "core"]
+ignore_missing_imports = true
+strict = false
+
+[build-system]
+requires = ["poetry-core"]
+build-backend = "poetry.core.masonry.api"
