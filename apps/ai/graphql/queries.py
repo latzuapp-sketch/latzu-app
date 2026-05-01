@@ -8,8 +8,6 @@ import strawberry
 
 from apps.ai.graphql.types import (
     AgentIntentGQL,
-    AgentNetworkStatusGQL,
-    AgentSummaryGQL,
     ChatMessageGQL,
     ChatSessionGQL,
     DailyBriefingGQL,
@@ -913,40 +911,3 @@ class Query:
 
     # ─── Agent Network ────────────────────────────────────────────────────────
 
-    @strawberry.field(description="Status of the full multi-agent network for a user")
-    async def agent_network_status(self, user_id: str) -> AgentNetworkStatusGQL:
-        import json as _json
-        from apps.ai.services.agent_bus import get_all_summaries_for_status
-        from apps.ai.services.organizer import get_or_create_user_model
-
-        summaries_raw, user_model, pending_counts = await asyncio.gather(
-            get_all_summaries_for_status(user_id),
-            get_or_create_user_model(user_id),
-            run_query(
-                """
-                MATCH (i:AgentIntent {user_id: $uid, status: 'pending'}) WITH count(i) AS ip
-                MATCH (f:FocusSignal {user_id: $uid, status: 'pending'}) RETURN ip, count(f) AS fp
-                """,
-                {"uid": user_id},
-            ),
-        )
-
-        agents = [
-            AgentSummaryGQL(
-                agent_name=s["agent_name"],
-                insights=s["insights"],
-                recommendations=_json.dumps(s["recommendations"], ensure_ascii=False),
-                metadata=_json.dumps(s["metadata"], ensure_ascii=False),
-                updated_at=s["updated_at"] or "",
-            )
-            for s in summaries_raw
-        ]
-
-        counts = pending_counts[0] if pending_counts else {}
-        return AgentNetworkStatusGQL(
-            agents=agents,
-            last_deep_reflection=user_model.get("last_deep_reflection"),
-            graph_health=user_model.get("graph_health", "unknown"),
-            total_intents_pending=int(counts.get("ip") or 0),
-            total_signals_pending=int(counts.get("fp") or 0),
-        )

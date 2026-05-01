@@ -16,14 +16,13 @@ AI Service (port 8001)
 
 Usage
 -----
-    # Both backends must be running first:
-    #   poetry run uvicorn apps.api.main:app --reload --port 8000
-    #   poetry run uvicorn apps.ai.main:app  --reload --port 8001
+    # Backend must be running first (single unified service):
+    #   poetry run uvicorn apps.main:app --reload --port 8000
 
     poetry run python scripts/seed.py
 
     # Target a different host (e.g. staging):
-    API_URL=http://staging:8000 AI_URL=http://staging:8001 poetry run python scripts/seed.py
+    API_URL=http://staging:8000 AI_URL=http://staging:8000 poetry run python scripts/seed.py
 """
 
 import json
@@ -1299,8 +1298,8 @@ def main() -> None:
         ai_ok  = check_service(client, AI_URL,  "AI Service :8001")
 
         if not api_ok:
-            print(f"\n{RED}{BOLD}Entity API is not running. Start it with:{RESET}")
-            print("  poetry run uvicorn apps.api.main:app --reload --port 8000\n")
+            print(f"\n{RED}{BOLD}Backend is not running. Start it with:{RESET}")
+            print("  poetry run uvicorn apps.main:app --reload --port 8000\n")
             sys.exit(1)
 
         # ── Seed ──────────────────────────────────────────────────────────────
@@ -1316,7 +1315,7 @@ def main() -> None:
         else:
             header("4 / 4  —  Knowledge Graph Extractions  (port 8001)")
             skip("AI Service not running — skipping extractions")
-            print(f"  {DIM}Start it with: poetry run uvicorn apps.ai.main:app --reload --port 8001{RESET}")
+            print(f"  {DIM}Start it with: poetry run uvicorn apps.main:app --reload --port 8000{RESET}")
 
     # ── Summary ───────────────────────────────────────────────────────────────
     print(f"\n{BOLD}{GREEN}{'─'*54}")

@@ -16,7 +16,6 @@ from strawberry.subscriptions import GRAPHQL_TRANSPORT_WS_PROTOCOL, GRAPHQL_WS_P
 from apps.api.graphql.mutations import Mutation as EntityMutation
 from apps.api.graphql.queries import Query as EntityQuery
 from apps.ai.routers.files import router as files_router
-from apps.ai.routers.learning import router as learning_router
 from apps.ai.routers.tts import router as tts_router
 from apps.api.routers.auth import router as auth_router
 from apps.api.routers.billing import router as billing_router
@@ -24,7 +23,6 @@ from apps.ai.graphql.mutations import Mutation as AIMutation
 from apps.ai.graphql.queries import Query as AIQuery
 from apps.ai.graphql.subscriptions import Subscription
 from apps.ai.services.embeddings import ensure_vector_index
-from apps.ai.services.learning.graph import ensure_learning_constraints
 from core.auth import get_context
 from core.config import get_settings
 from core.db import connect as db_connect, disconnect as db_disconnect, ensure_constraints, run_query, run_write
@@ -130,7 +128,6 @@ async def lifespan(app: FastAPI):
     await db_connect()
     await ensure_constraints()
     await ensure_vector_index()
-    await ensure_learning_constraints()
     await seed_entity_types()
     from apps.ai.services.notification_poller import start_notification_poller
     await start_notification_poller(sio)
@@ -181,7 +178,6 @@ _fastapi_app.include_router(auth_router)
 _fastapi_app.include_router(billing_router)
 _fastapi_app.include_router(tts_router)
 _fastapi_app.include_router(files_router, prefix="/api")
-_fastapi_app.include_router(learning_router, prefix="/api")
 
 
 @_fastapi_app.get("/health", tags=["health"])

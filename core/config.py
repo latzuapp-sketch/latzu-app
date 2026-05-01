@@ -54,11 +54,6 @@ class Settings(BaseSettings):
     # CORS
     cors_origins: str = "http://localhost:3000,http://localhost:5173"
 
-    # WhatsApp Business API (Meta Cloud API)
-    whatsapp_phone_number_id: str = ""
-    whatsapp_access_token: str = ""
-    whatsapp_verify_token: str = "latzu_whatsapp_verify_2025"
-
     # Stripe
     stripe_api_key: str = ""
     stripe_webhook_secret: str = ""

@@ -920,22 +920,6 @@ class Mutation:
         asyncio.create_task(run_reflection_cycle(user_id, depth="deep"))
         return DeleteResult(success=True, message="Deep reflection cycle queued.")
 
-    @strawberry.mutation(
-        description=(
-            "Trigger the full multi-agent network: dispatches books, planning, and workspace "
-            "sub-agents in parallel, then runs a deep reflection cycle to synthesize insights."
-        )
-    )
-    async def trigger_agent_network(self, info: Info) -> DeleteResult:
-        import asyncio
-        from apps.ai.services.organizer import run_reflection_cycle
-        user_id = require_user(info).user_id
-        asyncio.create_task(run_reflection_cycle(user_id, depth="deep"))
-        return DeleteResult(
-            success=True,
-            message="Multi-agent network cycle queued. Sub-agents dispatched: books, planning, organizer.",
-        )
-
     @strawberry.mutation(description="Dismiss a FocusSignal notification")
     async def dismiss_focus_signal(self, info: Info, signal_id: str) -> IntentActionResult:
         from apps.ai.services.organizer import dismiss_focus_signal as _dismiss

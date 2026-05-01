@@ -488,28 +488,6 @@ class WorkspaceOrganizeResultGQL:
     message: str = ""
 
 
-# ─── Agent Network types ─────────────────────────────────────────────────────
-
-@strawberry.type
-class AgentSummaryGQL:
-    """Latest analysis summary from a sub-agent (books, planning, organizer)."""
-    agent_name: str
-    insights: list[str] = strawberry.field(default_factory=list)
-    recommendations: str = "[]"   # JSON array
-    metadata: str = "{}"          # JSON object
-    updated_at: str = ""
-
-
-@strawberry.type
-class AgentNetworkStatusGQL:
-    """Status of the full multi-agent network for the current user."""
-    agents: list[AgentSummaryGQL] = strawberry.field(default_factory=list)
-    last_deep_reflection: Optional[str] = None
-    graph_health: str = "unknown"
-    total_intents_pending: int = 0
-    total_signals_pending: int = 0
-
-
 # ─── Planning Intelligence types ──────────────────────────────────────────────
 
 @strawberry.type
