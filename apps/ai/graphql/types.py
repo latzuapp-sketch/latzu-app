@@ -387,6 +387,35 @@ class FocusSignalGQL:
     action_payload: str     # JSON object — optional action the user can trigger
     status: str         # pending | sent | dismissed | acted
     created_at: str
+    # Bidirectional signal fields (goal clarification / recalibration)
+    response_options: str = "[]"      # JSON array of {value, label} — tappable options
+    was_effective: Optional[bool] = None
+    user_response: Optional[str] = None
+    responded_at: Optional[str] = None
+
+
+@strawberry.type
+class GoalNodeGQL:
+    """A user goal with lifecycle managed by the goal achievement engine."""
+    id: str
+    user_id: str
+    title: str
+    raw_statement: str
+    status: str         # vague | clarifying | clear | active | achieved | abandoned
+    why: str
+    success_criteria: str
+    deadline: str
+    time_per_week: float
+    current_level: str
+    main_blocker: str
+    progress_score: float
+    plan_id: str
+    clarification_step: int
+    pending_question_signal_id: str
+    source: str         # manual | behavior | chat
+    last_activity: str
+    created_at: str
+    updated_at: str
 
 
 @strawberry.type
@@ -412,6 +441,73 @@ class SearchResultItemGQL:
     result_type: str      # "knowledge" | "book" | "note" | "plan" | "chat"
     url: str              # frontend route to push to
     metadata: Optional[str] = None  # JSON: {author, status, type, ...}
+
+
+# ─── Onboarding preview types ────────────────────────────────────────────────
+
+@strawberry.type
+class ProposedPageGQL:
+    title: str
+    description: str = ""
+    icon: str = "📄"
+
+@strawberry.type
+class ProposedWorkspaceGQL:
+    title: str
+    icon: str
+    description: str = ""
+    pages: list[ProposedPageGQL] = strawberry.field(default_factory=list)
+
+@strawberry.type
+class ProposedTaskGQL:
+    title: str
+    area: str = ""
+
+@strawberry.type
+class OnboardingPreviewGQL:
+    personality_badges: list[str] = strawberry.field(default_factory=list)
+    workspaces: list[ProposedWorkspaceGQL] = strawberry.field(default_factory=list)
+    initial_tasks: list[ProposedTaskGQL] = strawberry.field(default_factory=list)
+    summary: str = ""
+
+
+# ─── Workspace organizer types ────────────────────────────────────────────────
+
+@strawberry.type
+class WorkspaceSuggestionGQL:
+    id: str
+    type: str           # "merge" | "move" | "create" | "rename" | "archive"
+    title: str
+    description: str
+    affected_ids: list[str] = strawberry.field(default_factory=list)
+
+@strawberry.type
+class WorkspaceOrganizeResultGQL:
+    success: bool
+    actions_taken: list[str] = strawberry.field(default_factory=list)
+    message: str = ""
+
+
+# ─── Agent Network types ─────────────────────────────────────────────────────
+
+@strawberry.type
+class AgentSummaryGQL:
+    """Latest analysis summary from a sub-agent (books, planning, organizer)."""
+    agent_name: str
+    insights: list[str] = strawberry.field(default_factory=list)
+    recommendations: str = "[]"   # JSON array
+    metadata: str = "{}"          # JSON object
+    updated_at: str = ""
+
+
+@strawberry.type
+class AgentNetworkStatusGQL:
+    """Status of the full multi-agent network for the current user."""
+    agents: list[AgentSummaryGQL] = strawberry.field(default_factory=list)
+    last_deep_reflection: Optional[str] = None
+    graph_health: str = "unknown"
+    total_intents_pending: int = 0
+    total_signals_pending: int = 0
 
 
 # ─── Planning Intelligence types ──────────────────────────────────────────────

@@ -24,8 +24,9 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from core.db import run_query, run_write
-from apps.ai.services.llm import generate_json
+from apps.ai.services.llm import generate_json, get_agent_model
 from apps.ai.services.interactions import get_recent_interactions, get_hot_nodes
+from apps.ai.services.agent_bus import get_agent_summaries, post_agent_summary
 
 logger = logging.getLogger(__name__)
 
@@ -69,11 +70,23 @@ Recent chat messages:
 Hot knowledge nodes:
 {hot_nodes}
 
-Workspaces:
+Full graph analysis:
+{graph_analysis}
+
+Workspaces and pages:
 {workspaces}
 
 User memory summary:
 {memory_summary}
+
+Books agent insights:
+{books_insights}
+
+Planning agent insights:
+{planning_insights}
+
+Self-observation (past agent actions and outcomes):
+{past_outcomes}
 
 Analyze everything above and return the updated model JSON."""
 
@@ -87,6 +100,10 @@ GRAPH ACTIONS — be conservative and specific:
 - Only propose changes for node IDs that exist in the data provided
 - Never invent content; only reorganize, tag, link, synthesize, or surface existing content
 - Prefer low-risk actions; mark anything that deletes or heavily restructures as medium/high risk
+- create_workspace_page: payload = {workspace_id, title, content (markdown summary), icon (emoji)}
+  Use this to scaffold useful pages inside existing workspaces based on what the user is studying.
+  Only create if the workspace doesn't already have a similar page.
+- create_workspace: payload = {title, icon, description} — only if a clear life area lacks a workspace
 
 FOCUS SIGNALS — be direct and personal:
 - The user values honesty. If they're procrastinating, name it. If they're doing well, acknowledge it.
@@ -105,10 +122,11 @@ Return ONLY a JSON object with:
 
 AgentIntent shape:
 {
-  "type": one of [tag_node, link_nodes, create_workspace, move_to_workspace,
-                  surface_connection, archive_stale, merge_nodes, create_synthesis_node,
-                  extract_concept, create_life_area, link_to_life_area, build_hierarchy,
-                  update_task_priority, update_task_due, deprecate_node],
+  "type": one of [tag_node, link_nodes, create_workspace, create_workspace_page,
+                  move_to_workspace, surface_connection, archive_stale, merge_nodes,
+                  create_synthesis_node, extract_concept, create_life_area,
+                  link_to_life_area, build_hierarchy, update_task_priority,
+                  update_task_due, deprecate_node],
   "title": string (max 60 chars),
   "description": string (one sentence, the benefit),
   "risk": "low" | "medium" | "high",
@@ -134,11 +152,17 @@ Key observations from this cycle:
 Available node IDs (use ONLY these in payloads):
 {available_node_ids}
 
-Available workspace IDs:
-{available_workspace_ids}
+Available workspaces (id + title + existing page titles):
+{available_workspaces}
 
 Active tasks (with IDs):
 {tasks}
+
+Books agent recommendations:
+{books_recommendations}
+
+Planning agent recommendations:
+{planning_recommendations}
 
 Propose graph actions and focus signals now."""
 
@@ -146,9 +170,16 @@ Propose graph actions and focus signals now."""
 # ── Entry point ───────────────────────────────────────────────────────────────
 
 async def run_reflection_cycle(user_id: str, depth: str = "lightweight") -> None:
-    """Entry point — called by interactions._maybe_trigger_reflection via asyncio.create_task."""
+    """Entry point — called by interactions._maybe_trigger_reflection via asyncio.create_task.
+
+    For deep cycles: dispatch all sub-agents first so their insights feed the synthesis.
+    """
     logger.info("Starting %s reflection for user %s", depth, user_id)
     try:
+        # Deep cycles: run all sub-agents in parallel before synthesis
+        if depth == "deep":
+            await _dispatch_sub_agents(user_id)
+
         context = await build_user_context(user_id, depth=depth)
         world_model, observations = await _synthesize_world_model(user_id, context)
 
@@ -166,6 +197,19 @@ async def run_reflection_cycle(user_id: str, depth: str = "lightweight") -> None
         if signals:
             await queue_focus_signals(user_id, signals)
 
+        # Goal engine: clarification questions, progress updates, implicit detection
+        asyncio.create_task(_run_goal_engine_cycle(user_id, depth))
+
+        # Post organizer's own summary to the bus (self-observation for next cycle)
+        if world_model:
+            obs = observations[:5] if isinstance(observations, list) else []
+            await post_agent_summary("organizer", user_id, obs, [], {
+                "depth": depth,
+                "intents_created": len(intents),
+                "signals_queued": len(signals),
+                "graph_health": world_model.get("graph_health", "unknown"),
+            })
+
         logger.info(
             "%s reflection done for user %s: %d intents, %d signals",
             depth, user_id, len(intents), len(signals),
@@ -174,25 +218,64 @@ async def run_reflection_cycle(user_id: str, depth: str = "lightweight") -> None
         logger.error("Reflection cycle failed for user %s: %s", user_id, exc, exc_info=True)
 
 
+async def _run_goal_engine_cycle(user_id: str, depth: str) -> None:
+    """Run all goal engine passes: clarification, progress, detection (deep only)."""
+    from apps.ai.services.goal_engine import (
+        run_clarification_cycle,
+        detect_implicit_goals,
+        update_goal_progress,
+        track_signal_effectiveness,
+        create_goal,
+    )
+    try:
+        await run_clarification_cycle(user_id)
+        await update_goal_progress(user_id)
+        if depth == "deep":
+            await track_signal_effectiveness(user_id)
+            detected = await detect_implicit_goals(user_id)
+            for g in detected[:2]:
+                await create_goal(
+                    user_id,
+                    g["title"],
+                    g.get("raw_statement", ""),
+                    source=g.get("source", "behavior"),
+                )
+        logger.info("Goal engine cycle done for user %s (depth=%s)", user_id, depth)
+    except Exception as exc:
+        logger.warning("Goal engine cycle error for user %s: %s", user_id, exc)
+
+
+async def _dispatch_sub_agents(user_id: str) -> None:
+    """Run all sub-agents in parallel and let them post to the agent bus."""
+    from apps.ai.services.books_agent import run_books_cycle
+    from apps.ai.services.planning_agent import run_planning_cycle
+
+    try:
+        await asyncio.gather(
+            run_books_cycle(user_id),
+            run_planning_cycle(user_id),
+            return_exceptions=True,
+        )
+        logger.info("Sub-agents completed for user %s", user_id)
+    except Exception as exc:
+        logger.warning("Sub-agent dispatch error for user %s: %s", user_id, exc)
+
+
 # ── Context assembly ──────────────────────────────────────────────────────────
 
 async def build_user_context(user_id: str, depth: str = "lightweight") -> dict[str, Any]:
-    """Assemble context payload at the requested depth."""
+    """Assemble context payload at the requested depth.
+
+    Deep mode adds: full graph analysis, workspace pages, agent bus summaries,
+    and self-observation from past intent outcomes.
+    """
     interactions_task = asyncio.create_task(
         get_recent_interactions(user_id, limit=40 if depth == "lightweight" else 100, hours=48 if depth == "lightweight" else 168)
     )
-    hot_nodes_task = asyncio.create_task(get_hot_nodes(user_id, limit=15 if depth == "lightweight" else 30))
+    hot_nodes_task = asyncio.create_task(get_hot_nodes(user_id, limit=15 if depth == "lightweight" else 40))
     model_task = asyncio.create_task(get_or_create_user_model(user_id))
 
-    workspaces_task = asyncio.create_task(run_query(
-        """
-        MATCH (w:EntityInstance {entity_type: 'Workspace', user_id: $uid})
-        RETURN w.id AS id, w.name AS name, w.description AS description,
-               w.heat_score AS heat_score
-        ORDER BY w.heat_score DESC LIMIT 20
-        """,
-        {"uid": user_id},
-    ))
+    workspaces_task = asyncio.create_task(_read_workspaces_with_pages(user_id))
 
     memory_task = asyncio.create_task(run_query(
         "MATCH (m:UserMemory {user_id: $uid}) RETURN m.summary AS summary, m.interests AS interests, m.knowledge_gaps AS gaps LIMIT 1",
@@ -216,6 +299,9 @@ async def build_user_context(user_id: str, depth: str = "lightweight") -> dict[s
         "tasks": [],
         "notes": [],
         "chat_messages": [],
+        "graph_analysis": {},
+        "agent_summaries": {},
+        "past_outcomes": [],
     }
 
     if depth in ("medium", "deep"):
@@ -227,6 +313,18 @@ async def build_user_context(user_id: str, depth: str = "lightweight") -> dict[s
         context["tasks"] = tasks
         context["notes"] = notes
         context["chat_messages"] = chat_messages
+
+    if depth == "deep":
+        graph_task = asyncio.create_task(_read_full_graph_analysis(user_id))
+        bus_task = asyncio.create_task(get_agent_summaries(user_id, max_age_hours=48))
+        outcomes_task = asyncio.create_task(_read_past_intent_outcomes(user_id))
+
+        graph_analysis, agent_summaries, past_outcomes = await asyncio.gather(
+            graph_task, bus_task, outcomes_task
+        )
+        context["graph_analysis"] = graph_analysis
+        context["agent_summaries"] = agent_summaries
+        context["past_outcomes"] = past_outcomes
 
     return context
 
@@ -292,6 +390,135 @@ async def _read_active_tasks(user_id: str) -> list[dict[str, Any]]:
             "content": props.get("content", ""),
         })
     return result
+
+
+async def _read_workspaces_with_pages(user_id: str) -> list[dict[str, Any]]:
+    """Read workspaces with their pages for richer context."""
+    rows = await run_query(
+        """
+        MATCH (w:EntityInstance {entity_type: 'Workspace', user_id: $uid})
+        OPTIONAL MATCH (w)-[:CONTAINS]->(p:EntityInstance {entity_type: 'Page'})
+        RETURN w.id AS id, w.properties AS ws_props, w.heat_score AS heat_score,
+               collect({id: p.id, props: p.properties}) AS pages
+        ORDER BY w.heat_score DESC LIMIT 20
+        """,
+        {"uid": user_id},
+    )
+    result = []
+    for r in rows:
+        try:
+            wp = json.loads(r["ws_props"]) if isinstance(r["ws_props"], str) else (r["ws_props"] or {})
+        except Exception:
+            wp = {}
+        page_titles = []
+        for pg in (r.get("pages") or []):
+            if not pg or not pg.get("id"):
+                continue
+            try:
+                pp = json.loads(pg["props"]) if isinstance(pg["props"], str) else (pg["props"] or {})
+                page_titles.append(pp.get("title", "Untitled"))
+            except Exception:
+                pass
+        result.append({
+            "id": r.get("id", ""),
+            "title": wp.get("title", ""),
+            "icon": wp.get("icon", "📁"),
+            "description": wp.get("description", ""),
+            "heat_score": r.get("heat_score") or 0.0,
+            "pages": page_titles,
+        })
+    return result
+
+
+async def _read_full_graph_analysis(user_id: str) -> dict[str, Any]:
+    """Full structural analysis of the user's knowledge graph.
+
+    Returns a compressed summary for LLM consumption — avoids sending
+    all node content but gives the model a complete picture of graph shape.
+    """
+    stats_task = asyncio.create_task(run_query(
+        """
+        MATCH (n:KnowledgeNode {user_id: $uid})
+        WITH count(n) AS user_nodes
+        OPTIONAL MATCH (n1:KnowledgeNode {user_id: $uid})-[r]->(n2:KnowledgeNode)
+        RETURN user_nodes, count(r) AS user_rels
+        """,
+        {"uid": user_id},
+    ))
+
+    hubs_task = asyncio.create_task(run_query(
+        """
+        MATCH (n:KnowledgeNode {user_id: $uid})
+        OPTIONAL MATCH (n)-[r]-()
+        WITH n, count(r) AS degree
+        WHERE degree > 0
+        RETURN n.id AS id, n.name AS name, n.type AS type,
+               degree, n.heat_score AS heat_score
+        ORDER BY degree DESC LIMIT 12
+        """,
+        {"uid": user_id},
+    ))
+
+    orphans_task = asyncio.create_task(run_query(
+        """
+        MATCH (n:KnowledgeNode {user_id: $uid})
+        WHERE NOT (n)-[]-()
+        RETURN n.id AS id, n.name AS name, n.type AS type,
+               n.created_at AS created_at
+        ORDER BY n.created_at DESC LIMIT 15
+        """,
+        {"uid": user_id},
+    ))
+
+    type_dist_task = asyncio.create_task(run_query(
+        """
+        MATCH (n:KnowledgeNode {user_id: $uid})
+        RETURN n.type AS type, count(n) AS count
+        ORDER BY count DESC
+        """,
+        {"uid": user_id},
+    ))
+
+    stale_task = asyncio.create_task(run_query(
+        """
+        MATCH (n:KnowledgeNode {user_id: $uid})
+        WHERE (n.heat_score < 0.05 OR n.heat_score IS NULL)
+          AND n.deprecated IS NULL
+        RETURN n.id AS id, n.name AS name, n.type AS type
+        ORDER BY n.created_at ASC LIMIT 12
+        """,
+        {"uid": user_id},
+    ))
+
+    stats, hubs, orphans, type_dist, stale = await asyncio.gather(
+        stats_task, hubs_task, orphans_task, type_dist_task, stale_task
+    )
+
+    return {
+        "stats": stats[0] if stats else {"user_nodes": 0, "user_rels": 0},
+        "hub_nodes": hubs,
+        "orphan_nodes": orphans,
+        "type_distribution": type_dist,
+        "stale_nodes": stale,
+    }
+
+
+async def _read_past_intent_outcomes(user_id: str) -> list[dict[str, Any]]:
+    """Read outcomes of past agent intents for self-observation.
+
+    The agent learns from what was applied vs. dismissed vs. failed.
+    """
+    rows = await run_query(
+        """
+        MATCH (i:AgentIntent {user_id: $uid})
+        WHERE i.status IN ['applied', 'dismissed', 'failed']
+        RETURN i.type AS type, i.title AS title,
+               i.status AS status, i.risk AS risk, i.updated_at AS updated_at
+        ORDER BY i.updated_at DESC LIMIT 30
+        """,
+        {"uid": user_id},
+    )
+    return rows
 
 
 # ── UserModel persistence ─────────────────────────────────────────────────────
@@ -391,6 +618,10 @@ async def _synthesize_world_model(
     depth = context.get("depth", "lightweight")
     hours = 48 if depth == "lightweight" else 168
 
+    agent_summaries = context.get("agent_summaries", {})
+    books_data = agent_summaries.get("books", {})
+    planning_data = agent_summaries.get("planning", {})
+
     prompt = _WORLD_MODEL_PROMPT.format(
         existing_model=json.dumps(context["user_model"], ensure_ascii=False, indent=2),
         hours=hours,
@@ -404,13 +635,17 @@ async def _synthesize_world_model(
             [{"content": m.get("content", "")[:300]} for m in context["chat_messages"][:30]],
             ensure_ascii=False, indent=2,
         ),
-        hot_nodes=json.dumps(context["hot_nodes"][:15], ensure_ascii=False, indent=2),
-        workspaces=json.dumps(context["workspaces"][:10], ensure_ascii=False, indent=2),
+        hot_nodes=json.dumps(context["hot_nodes"][:20], ensure_ascii=False, indent=2),
+        graph_analysis=json.dumps(context.get("graph_analysis", {}), ensure_ascii=False, indent=2),
+        workspaces=json.dumps(context["workspaces"][:15], ensure_ascii=False, indent=2),
         memory_summary=context["memory_summary"] or "No summary available.",
+        books_insights=json.dumps(books_data.get("insights", []), ensure_ascii=False),
+        planning_insights=json.dumps(planning_data.get("insights", []), ensure_ascii=False),
+        past_outcomes=json.dumps(context.get("past_outcomes", [])[:20], ensure_ascii=False, indent=2),
     )
 
     try:
-        result = await generate_json(prompt, system_instruction=_WORLD_MODEL_SYSTEM, temperature=0.2)
+        result = await generate_json(prompt, system_instruction=_WORLD_MODEL_SYSTEM, temperature=0.2, model_name=get_agent_model())
         if isinstance(result, dict):
             observations = result.pop("key_observations", [])
             return result, observations if isinstance(observations, list) else []
@@ -428,18 +663,40 @@ async def _synthesize_actions(
 ) -> dict[str, Any]:
     """Phase 2 — produce graph intents and focus signals from the world model."""
     hot_node_ids = [n.get("id", "") for n in context["hot_nodes"] if n.get("id")]
-    workspace_ids = [w.get("id", "") for w in context["workspaces"] if w.get("id")]
+
+    # Build rich workspace list with existing page titles for the LLM
+    workspaces_with_pages = [
+        {
+            "id": w.get("id", ""),
+            "title": w.get("title") or w.get("name", ""),
+            "icon": w.get("icon", "📁"),
+            "existing_pages": w.get("pages", []),
+        }
+        for w in context["workspaces"] if w.get("id")
+    ]
+
+    agent_summaries = context.get("agent_summaries", {})
+    books_recs = agent_summaries.get("books", {}).get("recommendations", [])
+    planning_recs = agent_summaries.get("planning", {}).get("recommendations", [])
+
+    # Add graph analysis node IDs to available pool
+    graph_hub_ids = [n.get("id", "") for n in context.get("graph_analysis", {}).get("hub_nodes", []) if n.get("id")]
+    graph_orphan_ids = [n.get("id", "") for n in context.get("graph_analysis", {}).get("orphan_nodes", []) if n.get("id")]
+    graph_stale_ids = [n.get("id", "") for n in context.get("graph_analysis", {}).get("stale_nodes", []) if n.get("id")]
+    all_node_ids = list(dict.fromkeys(hot_node_ids + graph_hub_ids + graph_orphan_ids + graph_stale_ids))
 
     prompt = _ACTIONS_PROMPT.format(
         world_model=json.dumps(world_model, ensure_ascii=False, indent=2),
         key_observations=json.dumps(observations, ensure_ascii=False, indent=2),
-        available_node_ids=json.dumps(hot_node_ids, ensure_ascii=False),
-        available_workspace_ids=json.dumps(workspace_ids, ensure_ascii=False),
+        available_node_ids=json.dumps(all_node_ids, ensure_ascii=False),
+        available_workspaces=json.dumps(workspaces_with_pages, ensure_ascii=False, indent=2),
         tasks=json.dumps(context["tasks"][:15], ensure_ascii=False, indent=2),
+        books_recommendations=json.dumps(books_recs[:5], ensure_ascii=False, indent=2),
+        planning_recommendations=json.dumps(planning_recs[:5], ensure_ascii=False, indent=2),
     )
 
     try:
-        result = await generate_json(prompt, system_instruction=_ACTIONS_SYSTEM, temperature=0.3)
+        result = await generate_json(prompt, system_instruction=_ACTIONS_SYSTEM, temperature=0.3, model_name=get_agent_model())
         if not isinstance(result, dict):
             return {"intents": [], "focus_signals": []}
 
@@ -505,6 +762,10 @@ async def queue_focus_signals(user_id: str, signals: list[dict[str, Any]]) -> li
         signal_id = str(uuid.uuid4())
         deliver_at = _compute_deliver_at(sig.get("delivery_timing", "now"))
 
+        action_payload = sig.get("action_payload") or {}
+        # Extract response_options as a top-level field for fast frontend access
+        response_options = action_payload.get("options", []) if isinstance(action_payload, dict) else []
+
         await run_write(
             """
             CREATE (f:FocusSignal {
@@ -516,6 +777,7 @@ async def queue_focus_signals(user_id: str, signals: list[dict[str, Any]]) -> li
               context: $context,
               related_node_ids: $related_node_ids,
               action_payload: $action_payload,
+              response_options: $response_options,
               status: 'pending',
               created_at: $now
             })
@@ -528,7 +790,8 @@ async def queue_focus_signals(user_id: str, signals: list[dict[str, Any]]) -> li
                 "deliver_at": deliver_at,
                 "context": sig.get("context", ""),
                 "related_node_ids": json.dumps(sig.get("related_node_ids") or []),
-                "action_payload": json.dumps(sig.get("action_payload") or {}),
+                "action_payload": json.dumps(action_payload),
+                "response_options": json.dumps(response_options),
                 "now": now,
             },
         )
@@ -558,7 +821,11 @@ async def get_focus_signals(
                f.deliver_at AS deliver_at, f.context AS context,
                f.related_node_ids AS related_node_ids,
                f.action_payload AS action_payload,
-               f.status AS status, f.created_at AS created_at
+               f.status AS status, f.created_at AS created_at,
+               f.response_options AS response_options,
+               f.was_effective AS was_effective,
+               f.user_response AS user_response,
+               f.responded_at AS responded_at
         ORDER BY f.deliver_at ASC
         LIMIT $limit
         """,
@@ -901,7 +1168,71 @@ async def _execute_intent(intent_type: str, payload: dict[str, Any], user_id: st
         await queue_focus_signals(user_id, [signal])
         return True
 
-    if intent_type in ("surface_connection", "create_workspace", "extract_concept"):
+    if intent_type == "create_workspace_page":
+        workspace_id = payload.get("workspace_id")
+        title = payload.get("title")
+        content = payload.get("content", "")
+        icon = payload.get("icon", "📄")
+        if not workspace_id or not title or not user_id:
+            return False
+        # Verify workspace belongs to user
+        ws_rows = await run_query(
+            "MATCH (w:EntityInstance {id: $wid, user_id: $uid}) RETURN w.id AS id",
+            {"wid": workspace_id, "uid": user_id},
+        )
+        if not ws_rows:
+            return False
+        # Check if a page with same title already exists
+        existing = await run_query(
+            """
+            MATCH (w:EntityInstance {id: $wid})-[:CONTAINS]->(p:EntityInstance {entity_type: 'Page'})
+            RETURN p.properties AS props
+            """,
+            {"wid": workspace_id},
+        )
+        for ex in existing:
+            try:
+                ep = json.loads(ex["props"]) if isinstance(ex["props"], str) else (ex["props"] or {})
+                if ep.get("title", "").lower() == title.lower():
+                    return True  # Already exists, count as success
+            except Exception:
+                pass
+        page_id = str(uuid.uuid4())
+        props = json.dumps({"title": title, "content": content, "icon": icon, "userId": user_id})
+        await run_write(
+            """
+            MATCH (ws:EntityInstance {id: $wid, user_id: $uid})
+            CREATE (p:EntityInstance {
+                id: $id, entity_type: 'Page', user_id: $uid,
+                properties: $props, created_at: $now, updated_at: $now
+            })
+            CREATE (ws)-[:CONTAINS]->(p)
+            """,
+            {"wid": workspace_id, "uid": user_id, "id": page_id, "props": props, "now": now},
+        )
+        return True
+
+    if intent_type == "create_workspace":
+        title = payload.get("title")
+        icon = payload.get("icon", "📁")
+        description = payload.get("description", "")
+        if not title or not user_id:
+            return False
+        ws_id = str(uuid.uuid4())
+        props = json.dumps({"title": title, "icon": icon, "description": description, "userId": user_id})
+        await run_write(
+            """
+            CREATE (w:EntityInstance {
+                id: $id, entity_type: 'Workspace', user_id: $uid,
+                properties: $props, created_at: $now, updated_at: $now,
+                heat_score: 0.0
+            })
+            """,
+            {"id": ws_id, "uid": user_id, "props": props, "now": now},
+        )
+        return True
+
+    if intent_type in ("surface_connection", "extract_concept"):
         return True
 
     if intent_type == "archive_stale":

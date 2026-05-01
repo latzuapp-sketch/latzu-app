@@ -273,14 +273,19 @@ The core knowledge storage layer — both user-generated nodes and curated book 
 
 ---
 
-### 5.8 Organizer Agent (Self-Organizing Workspace)
+### 5.8 Organizer Agent (Multi-Agent Intelligence Network)
 
-Two-phase intelligent workspace curator. Design doc: `docs/plans/2026-04-30-smart-organizer-agent-design.md`.
+**Multi-agent architecture** (as of 2026-05-01):
+- **Master orchestrator** (`organizer.py`) — reads all sub-agent outputs + full graph analysis
+- **Books sub-agent** (`books_agent.py`) — reading pattern analysis, next-read recommendations
+- **Planning sub-agent** (`planning_agent.py`) — at-risk plan detection, capacity analysis
+- **Agent bus** (`agent_bus.py`) — `AgentSummary` nodes in Neo4j for inter-agent communication
+- All sub-agents run in parallel before deep synthesis
 
 **Three reflection depths:**
 - `lightweight` — 8 events + 4h cooldown (quick housekeeping)
 - `medium` — triggered by significant events: `plan.created`, `task.completed`, `book.completed`, `knowledge.saved`, `plan.milestone`
-- `deep` — once daily or `triggerDeepReflection` mutation (full curation pass)
+- `deep` — once daily or `triggerDeepReflection`/`triggerAgentNetwork` mutation (full curation pass — dispatches all sub-agents)
 
 | Feature | Status | Notes |
 |---|---|---|
@@ -296,8 +301,18 @@ Two-phase intelligent workspace curator. Design doc: `docs/plans/2026-04-30-smar
 | **Phase 1 LLM — world model synthesis** | ✅ Done | Updates UserModel from full context |
 | **Phase 2 LLM — actions + signals** | ✅ Done | Produces intents + FocusSignals |
 | `create_agent_intents()` — persist to Neo4j | ✅ Done | status=pending |
-| `apply_low_risk_intents()` — auto-apply | ✅ Done | All intent types |
+| `apply_low_risk_intents()` — auto-apply | ✅ Done | All intent types + create_workspace_page |
 | `approve_intent()` / `dismiss_intent()` | ✅ Done | Manual user control |
+| **Multi-agent network** | ✅ Done | books_agent.py + planning_agent.py + agent_bus.py |
+| **`_dispatch_sub_agents()` — parallel sub-agent dispatch** | ✅ Done | Called at start of deep reflection |
+| **`_read_full_graph_analysis()` — full structural graph traversal** | ✅ Done | Hubs, orphans, stale, type distribution |
+| **`_read_workspaces_with_pages()` — workspaces + existing page titles** | ✅ Done | Prevents duplicate page creation |
+| **`_read_past_intent_outcomes()` — self-observation loop** | ✅ Done | Agent reads own applied/dismissed/failed intents |
+| **`create_workspace_page` intent type + executor** | ✅ Done | Scaffolds pages inside workspaces automatically |
+| **Agent bus `AgentSummary` nodes in Neo4j** | ✅ Done | One per (agent_name, user_id), always latest |
+| **`agentNetworkStatus` GQL query** | ✅ Done | Returns all sub-agent summaries + graph health |
+| **`triggerAgentNetwork` GQL mutation** | ✅ Done | Triggers full multi-agent deep cycle |
+| **`useAgentNetwork.ts` frontend hook** | ✅ Done | `useAgentNetworkStatus` + `useTriggerAgentNetwork` |
 | **`FocusSignal` nodes — timed notifications** | ✅ Done | Agent-chosen deliver_at (now/morning/evening/weekly) |
 | **`queue_focus_signals()` / `get_focus_signals()`** | ✅ Done |  |
 | **`LifeArea` nodes** | ✅ Done | Auto-detected clusters, `create_life_area` intent executor |
@@ -317,8 +332,41 @@ Two-phase intelligent workspace curator. Design doc: `docs/plans/2026-04-30-smar
 | `IntentPanel.tsx` component | ✅ Done | INTENT_ICONS expanded with 9 new types |
 | **IntentPanel mounted in Sidebar** | ✅ Done | Between SidebarNav and SidebarFooter when !collapsed |
 | **FocusSignal bell in Header** | ✅ Done | Due signals shown in notification dropdown with dismiss |
+| **Bidirectional FocusSignal (response options)** | ✅ Done | Signals carry `response_options` (JSON array); Header renders tappable buttons; `respondToSignal` mutation updates GoalNode |
 | **Interaction tracking callsites** | ✅ Done | 11 events wired across 5 files (see below) |
 | **End-to-end tested** | ❌ Not done | Not deployed yet |
+
+### 5.9 Goal Achievement Engine (`goal_engine.py`)
+
+**Philosophy:** The agent's north star is helping users achieve their goals — not just organizing information.
+
+**Architecture:**
+- `GoalNode` — first-class Neo4j node with lifecycle: `vague → clarifying → clear → active → achieved/abandoned`
+- **Clarification cycle** — 6 sequential questions (why, success_criteria, deadline, time_per_week, current_level, main_blocker), one per reflection cycle, delivered as bidirectional `FocusSignal` with tappable options
+- **Plan generation** — when all 6 questions answered, LLM generates phases+tasks. If infeasible (hours don't fit deadline), sends recalibration signal instead
+- **Implicit detection** — every deep reflection scans chat/tasks/notes for goals the user didn't explicitly state; auto-creates GoalNodes with `source=behavior`
+- **Progress tracking** — counts done/total tasks in the linked plan; marks `achieved` at ≥95%
+- **Signal effectiveness** — 24-72h window: marks `was_effective` on FocusSignals based on whether user acted on them
+
+| Feature | Status | Notes |
+|---|---|---|
+| `GoalNode` Neo4j schema + constraints | ✅ Done | id unique, indexed by user_id + status |
+| `create_goal` / `get_goal` / `get_user_goals` / `update_goal_field` | ✅ Done | Full CRUD |
+| `run_clarification_cycle()` | ✅ Done | One question per reflection, skips if pending signal unanswered |
+| `respond_to_signal()` | ✅ Done | Updates GoalNode field, advances step, triggers plan gen at step 6 |
+| `_generate_plan_for_goal()` + `_persist_plan()` | ✅ Done | LLM → ActionPlan + PlanningTask nodes |
+| `detect_implicit_goals()` | ✅ Done | LLM scans chat/tasks/notes, returns medium+ confidence goals |
+| `update_goal_progress()` | ✅ Done | Counts done tasks in plan, marks achieved at ≥95% |
+| `track_signal_effectiveness()` | ✅ Done | 24-72h window, marks `was_effective` on FocusSignal nodes |
+| `_run_goal_engine_cycle()` in organizer | ✅ Done | Runs after every reflection cycle as `asyncio.create_task` |
+| `GoalNodeGQL` type | ✅ Done | All fields exposed |
+| `userGoals(userId, status)` query | ✅ Done | Filterable by status |
+| `createGoal(title, rawStatement)` mutation | ✅ Done | Requires auth |
+| `respondToSignal(signalId, responseValue, responseLabel)` mutation | ✅ Done | Requires auth |
+| `FocusSignalGQL` updated with bidirectional fields | ✅ Done | `responseOptions`, `wasEffective`, `userResponse`, `respondedAt` |
+| `GET_USER_GOALS`, `CREATE_GOAL`, `RESPOND_TO_SIGNAL` GQL ops | ✅ Done | In `operations.ts` |
+| `useGoals.ts` frontend hook | ✅ Done | `useUserGoals`, `useCreateGoal`, `useRespondToSignal` |
+| Header.tsx — response option buttons | ✅ Done | Rendered below signal message when `responseOptions` present |
 
 **Wired event callsites:**
 | Event | File |
@@ -747,6 +795,24 @@ Full vision + architecture: `docs/plans/2026-04-30-latzu-intelligence-platform.m
 | Keyboard navigation | ✅ Done | ↑↓ navigate, Enter open + add to recents, Esc close |
 | Recent items | ✅ Done | localStorage `latzu:recent_items`, shown when query is empty |
 | Result grouping by type | ✅ Done | knowledge / book / note / plan / chat with icons + colors |
+
+### Phase 7 — Deep Onboarding + Workspace Agent ✅ COMPLETE
+| Item | Status | Notes |
+|---|---|---|
+| New `OnboardingData` type | ✅ Done | `src/types/user.ts` — motivations, activeAreas, personality, aiPersonality, vision90 |
+| 7-step onboarding UI | ✅ Done | `src/app/(auth)/onboarding/page.tsx` — full multiple-choice rewrite |
+| `OnboardingPreviewGQL` types | ✅ Done | `apps/ai/graphql/types.py` — ProposedPage/Workspace/Task |
+| `generate_onboarding_preview` mutation | ✅ Done | LLM generates workspace proposal from answers |
+| `onboarding_preview.py` service | ✅ Done | Builds rich prompt, calls `generate_json`, returns structured preview |
+| Preview page | ✅ Done | `src/app/(auth)/onboarding/preview/page.tsx` — editable workspaces/pages, personality badges |
+| "Armando tu espacio" page | ✅ Done | `src/app/(auth)/personalizando/page.tsx` — dynamic steps from preview data |
+| Workspace organizer backend | ✅ Done | `apps/ai/services/workspace_organizer.py` — suggestions + instruction modes |
+| `WorkspaceSuggestionGQL` / `WorkspaceOrganizeResultGQL` | ✅ Done | New GQL types |
+| 3 workspace agent mutations | ✅ Done | `getWorkspaceSuggestions`, `organizeWorkspaceInstruction`, `applyWorkspaceSuggestion` |
+| `WorkspaceAgent` component | ✅ Done | `src/components/workspace/WorkspaceAgent.tsx` — slide-in panel with 2 tabs |
+| Workspace page wired | ✅ Done | "Organizar con IA" button in workspace header |
+| Personalize API updated | ✅ Done | `/api/user/personalize/route.ts` passes all new fields |
+| Personalization service updated | ✅ Done | System prompt reads preview + personality data |
 
 ### Other Pending
 | Item | Notes |

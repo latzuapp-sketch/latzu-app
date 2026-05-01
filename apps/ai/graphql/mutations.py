@@ -12,8 +12,10 @@ from apps.ai.graphql.types import (
     DeleteResult,
     ExtractionResult,
     FlashcardGQL,
+    GoalNodeGQL,
     IntentActionResult,
     KnowledgeNodeGQL,
+    OnboardingPreviewGQL,
     PersonalizationResult,
     QuickCaptureResultGQL,
     RecommendationGQL,
@@ -23,6 +25,8 @@ from apps.ai.graphql.types import (
     StudyContentGQL,
     StudyNotificationGQL,
     UserMemoryGQL,
+    WorkspaceOrganizeResultGQL,
+    WorkspaceSuggestionGQL,
     YouTubeResult,
 )
 from apps.ai.models.extraction import ContentType, ExtractionRequest
@@ -150,6 +154,38 @@ class PersonalizeUserInput:
     semester: Optional[str] = None
     country: Optional[str] = None
     # aprendiz fields
+    study_focus: Optional[str] = None
+    # New deep-profile fields
+    motivations: Optional[list[str]] = None
+    active_areas: Optional[list[str]] = None
+    planning_style: Optional[str] = None
+    energy_peak: Optional[str] = None
+    feedback_style: Optional[str] = None
+    work_pace: Optional[str] = None
+    main_blocker: Optional[str] = None
+    main_motivator: Optional[str] = None
+    ai_personality: Optional[list[str]] = None
+    vision_90: Optional[str] = None   # JSON: {area: level}
+
+
+@strawberry.input
+class OnboardingPreviewInput:
+    """Full onboarding answers — used to generate the workspace preview via LLM."""
+    profile_type: str
+    motivations: Optional[list[str]] = None
+    active_areas: Optional[list[str]] = None
+    planning_style: Optional[str] = None
+    energy_peak: Optional[str] = None
+    feedback_style: Optional[str] = None
+    work_pace: Optional[str] = None
+    main_blocker: Optional[str] = None
+    main_motivator: Optional[str] = None
+    ai_personality: Optional[list[str]] = None
+    vision_90: Optional[str] = None   # JSON: {area: level}
+    university: Optional[str] = None
+    career: Optional[str] = None
+    semester: Optional[str] = None
+    country: Optional[str] = None
     study_focus: Optional[str] = None
 
 
@@ -884,6 +920,22 @@ class Mutation:
         asyncio.create_task(run_reflection_cycle(user_id, depth="deep"))
         return DeleteResult(success=True, message="Deep reflection cycle queued.")
 
+    @strawberry.mutation(
+        description=(
+            "Trigger the full multi-agent network: dispatches books, planning, and workspace "
+            "sub-agents in parallel, then runs a deep reflection cycle to synthesize insights."
+        )
+    )
+    async def trigger_agent_network(self, info: Info) -> DeleteResult:
+        import asyncio
+        from apps.ai.services.organizer import run_reflection_cycle
+        user_id = require_user(info).user_id
+        asyncio.create_task(run_reflection_cycle(user_id, depth="deep"))
+        return DeleteResult(
+            success=True,
+            message="Multi-agent network cycle queued. Sub-agents dispatched: books, planning, organizer.",
+        )
+
     @strawberry.mutation(description="Dismiss a FocusSignal notification")
     async def dismiss_focus_signal(self, info: Info, signal_id: str) -> IntentActionResult:
         from apps.ai.services.organizer import dismiss_focus_signal as _dismiss
@@ -898,3 +950,146 @@ class Mutation:
         if not result:
             return DeleteResult(success=False, message="Plan not found.")
         return DeleteResult(success=True, message=f"Plan health refreshed: {result['status']}")
+
+    # ─── Onboarding preview ───────────────────────────────────────────────────
+
+    @strawberry.mutation(description="Generate a proposed workspace structure from onboarding answers (no writes, preview only)")
+    async def generate_onboarding_preview(
+        self, input: OnboardingPreviewInput, info: Info
+    ) -> OnboardingPreviewGQL:
+        from apps.ai.services.onboarding_preview import generate_preview
+        user_id = require_user(info).user_id
+        result = await generate_preview(user_id=user_id, data={
+            "profileType":    input.profile_type,
+            "motivations":    input.motivations or [],
+            "activeAreas":    input.active_areas or [],
+            "planningStyle":  input.planning_style,
+            "energyPeak":     input.energy_peak,
+            "feedbackStyle":  input.feedback_style,
+            "workPace":       input.work_pace,
+            "mainBlocker":    input.main_blocker,
+            "mainMotivator":  input.main_motivator,
+            "aiPersonality":  input.ai_personality or [],
+            "vision90":       input.vision_90,
+            "university":     input.university,
+            "career":         input.career,
+            "semester":       input.semester,
+            "country":        input.country,
+            "studyFocus":     input.study_focus,
+        })
+        from apps.ai.graphql.types import ProposedWorkspaceGQL, ProposedPageGQL, ProposedTaskGQL
+        workspaces = [
+            ProposedWorkspaceGQL(
+                title=w["title"],
+                icon=w.get("icon", "📁"),
+                description=w.get("description", ""),
+                pages=[
+                    ProposedPageGQL(
+                        title=p["title"],
+                        description=p.get("description", ""),
+                        icon=p.get("icon", "📄"),
+                    )
+                    for p in w.get("pages", [])
+                ],
+            )
+            for w in result.get("workspaces", [])
+        ]
+        tasks = [
+            ProposedTaskGQL(title=t["title"], area=t.get("area", ""))
+            for t in result.get("initial_tasks", [])
+        ]
+        return OnboardingPreviewGQL(
+            personality_badges=result.get("personality_badges", []),
+            workspaces=workspaces,
+            initial_tasks=tasks,
+            summary=result.get("summary", ""),
+        )
+
+    # ─── Workspace organizer ──────────────────────────────────────────────────
+
+    @strawberry.mutation(description="Generate AI suggestions to auto-organize the user's workspace")
+    async def get_workspace_suggestions(self, info: Info) -> list[WorkspaceSuggestionGQL]:
+        from apps.ai.services.workspace_organizer import generate_suggestions
+        user_id = require_user(info).user_id
+        suggestions = await generate_suggestions(user_id)
+        return [
+            WorkspaceSuggestionGQL(
+                id=s["id"],
+                type=s["type"],
+                title=s["title"],
+                description=s["description"],
+                affected_ids=s.get("affected_ids", []),
+            )
+            for s in suggestions
+        ]
+
+    @strawberry.mutation(description="Execute a natural-language workspace organization instruction")
+    async def organize_workspace_instruction(
+        self, info: Info, instruction: str
+    ) -> WorkspaceOrganizeResultGQL:
+        from apps.ai.services.workspace_organizer import execute_instruction
+        user_id = require_user(info).user_id
+        result = await execute_instruction(user_id, instruction)
+        return WorkspaceOrganizeResultGQL(
+            success=result["success"],
+            actions_taken=result.get("actions_taken", []),
+            message=result.get("message", ""),
+        )
+
+    @strawberry.mutation(description="Apply a specific workspace suggestion by ID")
+    async def apply_workspace_suggestion(
+        self, info: Info, suggestion_id: str, suggestion_data: str
+    ) -> WorkspaceOrganizeResultGQL:
+        from apps.ai.services.workspace_organizer import apply_suggestion
+        user_id = require_user(info).user_id
+        import json
+        data = json.loads(suggestion_data)
+        result = await apply_suggestion(user_id, suggestion_id, data)
+        return WorkspaceOrganizeResultGQL(
+            success=result["success"],
+            actions_taken=result.get("actions_taken", []),
+            message=result.get("message", ""),
+        )
+
+    # ─── Goal Achievement Engine ──────────────────────────────────────────────
+
+    @strawberry.mutation(description="Create a new goal. The clarification cycle begins on the next reflection cycle.")
+    async def create_goal(
+        self,
+        info: Info,
+        title: str,
+        raw_statement: str = "",
+    ) -> GoalNodeGQL:
+        from apps.ai.services.goal_engine import create_goal as _create
+        user_id = require_user(info).user_id
+        g = await _create(user_id, title, raw_statement, source="manual")
+        return GoalNodeGQL(
+            id=g["id"], user_id=g["user_id"], title=g["title"],
+            raw_statement=g["raw_statement"], status=g["status"],
+            why=g["why"], success_criteria=g["success_criteria"],
+            deadline=g["deadline"], time_per_week=g["time_per_week"],
+            current_level=g["current_level"], main_blocker=g["main_blocker"],
+            progress_score=g["progress_score"], plan_id=g["plan_id"],
+            clarification_step=g["clarification_step"],
+            pending_question_signal_id=g["pending_question_signal_id"],
+            source=g["source"], last_activity=g["last_activity"],
+            created_at=g["created_at"], updated_at=g["updated_at"],
+        )
+
+    @strawberry.mutation(description="Submit a response to a bidirectional FocusSignal (goal clarification, recalibration options, etc.)")
+    async def respond_to_signal(
+        self,
+        info: Info,
+        signal_id: str,
+        response_value: str,
+        response_label: str = "",
+    ) -> DeleteResult:
+        from apps.ai.services.goal_engine import respond_to_signal as _respond
+        user_id = require_user(info).user_id
+        result = await _respond(signal_id, user_id, response_value, response_label)
+        if "error" in result:
+            return DeleteResult(success=False, message=result["error"])
+        return DeleteResult(
+            success=True,
+            message=f"Respuesta registrada para goal {result.get('goal_id', '')}",
+        )

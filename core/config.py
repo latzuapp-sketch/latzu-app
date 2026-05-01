@@ -30,9 +30,9 @@ class Settings(BaseSettings):
 
     # Models (used when ai_provider = "gemini")
     ai_model_name: str = "gemini-2.0-flash"
-    # Agent model — interactive chat, must support reliable function calling
+    # Agent model — interactive chat + background multi-agent reflection
     agent_model_name: str = "gemini-2.0-flash"
-    # Content model — quiz/lesson/flashcard generation (can be more capable)
+    # Content model — quiz/lesson/flashcard generation
     content_model_name: str = "gemini-2.0-flash"
     embedding_model: str = "models/text-embedding-004"
     embedding_dimension: int = 768

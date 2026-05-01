@@ -8,6 +8,8 @@ import strawberry
 
 from apps.ai.graphql.types import (
     AgentIntentGQL,
+    AgentNetworkStatusGQL,
+    AgentSummaryGQL,
     ChatMessageGQL,
     ChatSessionGQL,
     DailyBriefingGQL,
@@ -15,6 +17,7 @@ from apps.ai.graphql.types import (
     DueCountGQL,
     FocusSignalGQL,
     FlashcardGQL,
+    GoalNodeGQL,
     InteractionStatsGQL,
     KnowledgeNodeDetail,
     KnowledgeNodeGQL,
@@ -769,8 +772,45 @@ class Query:
                 action_payload=r.get("action_payload") or "{}",
                 status=r["status"],
                 created_at=r.get("created_at", ""),
+                response_options=r.get("response_options") or "[]",
+                was_effective=r.get("was_effective"),
+                user_response=r.get("user_response"),
+                responded_at=r.get("responded_at"),
             )
             for r in rows
+        ]
+
+    @strawberry.field(description="List GoalNodes for a user, optionally filtered by status")
+    async def user_goals(
+        self,
+        user_id: str,
+        status: Optional[str] = None,
+    ) -> list[GoalNodeGQL]:
+        from apps.ai.services.goal_engine import get_user_goals
+        goals = await get_user_goals(user_id, status=status or None)
+        return [
+            GoalNodeGQL(
+                id=g["id"],
+                user_id=g["user_id"],
+                title=g["title"],
+                raw_statement=g["raw_statement"],
+                status=g["status"],
+                why=g["why"],
+                success_criteria=g["success_criteria"],
+                deadline=g["deadline"],
+                time_per_week=g["time_per_week"],
+                current_level=g["current_level"],
+                main_blocker=g["main_blocker"],
+                progress_score=g["progress_score"],
+                plan_id=g["plan_id"],
+                clarification_step=g["clarification_step"],
+                pending_question_signal_id=g["pending_question_signal_id"],
+                source=g["source"],
+                last_activity=g["last_activity"],
+                created_at=g["created_at"],
+                updated_at=g["updated_at"],
+            )
+            for g in goals
         ]
 
     @strawberry.field(description="Auto-detected life area clusters for a user")
@@ -870,3 +910,43 @@ class Query:
         for group in groups:
             merged.extend(group)
         return merged[:limit]
+
+    # ─── Agent Network ────────────────────────────────────────────────────────
+
+    @strawberry.field(description="Status of the full multi-agent network for a user")
+    async def agent_network_status(self, user_id: str) -> AgentNetworkStatusGQL:
+        import json as _json
+        from apps.ai.services.agent_bus import get_all_summaries_for_status
+        from apps.ai.services.organizer import get_or_create_user_model
+
+        summaries_raw, user_model, pending_counts = await asyncio.gather(
+            get_all_summaries_for_status(user_id),
+            get_or_create_user_model(user_id),
+            run_query(
+                """
+                MATCH (i:AgentIntent {user_id: $uid, status: 'pending'}) WITH count(i) AS ip
+                MATCH (f:FocusSignal {user_id: $uid, status: 'pending'}) RETURN ip, count(f) AS fp
+                """,
+                {"uid": user_id},
+            ),
+        )
+
+        agents = [
+            AgentSummaryGQL(
+                agent_name=s["agent_name"],
+                insights=s["insights"],
+                recommendations=_json.dumps(s["recommendations"], ensure_ascii=False),
+                metadata=_json.dumps(s["metadata"], ensure_ascii=False),
+                updated_at=s["updated_at"] or "",
+            )
+            for s in summaries_raw
+        ]
+
+        counts = pending_counts[0] if pending_counts else {}
+        return AgentNetworkStatusGQL(
+            agents=agents,
+            last_deep_reflection=user_model.get("last_deep_reflection"),
+            graph_health=user_model.get("graph_health", "unknown"),
+            total_intents_pending=int(counts.get("ip") or 0),
+            total_signals_pending=int(counts.get("fp") or 0),
+        )

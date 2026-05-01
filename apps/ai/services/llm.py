@@ -2,6 +2,11 @@
 
 Set AI_PROVIDER=azure_openai in your .env to switch providers.
 All other AI services import from this module instead of gemini.py directly.
+
+Model slots (all configurable in .env):
+  AI_MODEL_NAME      — default chat / RAG calls
+  AGENT_MODEL_NAME   — interactive chat agent + all background reflection agents
+  CONTENT_MODEL_NAME — quiz/lesson/flashcard generation
 """
 
 from collections.abc import Callable
@@ -12,6 +17,16 @@ from core.config import get_settings
 
 def _use_azure() -> bool:
     return get_settings().ai_provider == "azure_openai"
+
+
+def get_agent_model() -> str:
+    """Return the model name to use for all agent reasoning calls.
+
+    Background agents (organizer, books, planning) use AGENT_MODEL_NAME so
+    the user can set a smarter model in .env without touching code.
+    e.g. AGENT_MODEL_NAME=gemini-2.5-pro
+    """
+    return get_settings().agent_model_name
 
 
 async def generate(

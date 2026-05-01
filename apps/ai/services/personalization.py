@@ -14,22 +14,22 @@ from apps.ai.services.llm import agent_chat_turn
 logger = logging.getLogger(__name__)
 
 _SYSTEM_PROMPT = """\
-Eres un asistente experto en organización académica y del aprendizaje personal.
-Tu única tarea es crear el espacio de aprendizaje inicial de un nuevo usuario en la plataforma Latzu.
+Eres un asistente experto en organización personal y productividad.
+Tu única tarea es crear el espacio inicial de un nuevo usuario en la plataforma Latzu,
+usando exactamente la estructura propuesta en el preview que el usuario ya aprobó.
 
 REGLAS:
 1. Usa SOLO las herramientas disponibles. No escribas texto explicativo.
-2. Para ESTUDIANTES UNIVERSITARIOS:
-   - Crea un workspace "📚 Materias" y añade una página por cada materia típica de su carrera y semestre.
-     Si no conoces las materias exactas, dedúcelas del nombre de la carrera (sé específico, no genérico).
-   - Crea un workspace "📝 Notas" vacío (sin páginas).
-3. Para APRENDICES INDEPENDIENTES:
-   - Crea un workspace basado en su área/tema de estudio o intereses principales.
-   - Crea un workspace "📝 Notas" vacío.
-4. Para TODOS los usuarios:
-   - Si declararon metas, crea un workspace "🎯 Mis Metas" con una página por cada meta.
-   - Crea 3-5 nodos de conocimiento (create_knowledge_node) con información clave sobre sus temas principales.
-5. Sé específico y útil — workspaces y páginas con nombres reales, no genéricos.
+2. Crea los workspaces y páginas EXACTAMENTE como se especifica en el preview aprobado.
+   Si no hay preview, infiere la estructura desde el perfil del usuario.
+3. Para cada workspace del preview: crea el workspace con su ícono y descripción,
+   luego crea cada página dentro de él.
+4. Crea también 3-5 nodos de conocimiento (create_knowledge_node) sobre los temas principales del usuario.
+5. Si el usuario tiene metas de 90 días declaradas, crea una página "Plan de 90 días"
+   en el workspace correspondiente con esas metas como contenido inicial.
+6. Sé específico y útil — workspaces y páginas con nombres reales, no genéricos.
+7. El ritmo de trabajo, el bloqueador principal y el estilo de feedback del usuario
+   deben guiar el tono y estructura del contenido que generes.
 """
 
 
@@ -58,6 +58,32 @@ def _build_profile_text(data: dict[str, Any]) -> str:
         lines.append(f"Nivel: {data['experience']}")
     if data.get("learningStyle"):
         lines.append(f"Estilo de aprendizaje: {data['learningStyle']}")
+
+    # New deep-profile fields
+    motivations = data.get("motivations") or []
+    if motivations:
+        lines.append(f"\nMOTIVACIONES: {'; '.join(motivations)}")
+
+    active_areas = data.get("activeAreas") or []
+    if active_areas:
+        lines.append(f"ÁREAS ACTIVAS: {', '.join(active_areas)}")
+
+    personality_parts = []
+    if data.get("planningStyle"):  personality_parts.append(f"planificación={data['planningStyle']}")
+    if data.get("energyPeak"):     personality_parts.append(f"energía={data['energyPeak']}")
+    if data.get("workPace"):       personality_parts.append(f"ritmo={data['workPace']}")
+    if data.get("mainBlocker"):    personality_parts.append(f"bloqueador={data['mainBlocker']}")
+    if personality_parts:
+        lines.append(f"PERSONALIDAD: {'; '.join(personality_parts)}")
+
+    if data.get("aiPersonality"):
+        lines.append(f"ESTILO DE IA: {', '.join(data['aiPersonality'])}")
+
+    if data.get("vision90"):
+        lines.append(f"VISIÓN 90 DÍAS: {data['vision90']}")
+
+    if data.get("previewWorkspaces"):
+        lines.append(f"\nPREVIEW APROBADO:\n{data['previewWorkspaces']}")
 
     interests = data.get("interests") or []
     if interests:

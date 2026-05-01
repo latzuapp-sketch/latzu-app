@@ -192,6 +192,18 @@ async def ensure_constraints() -> None:
         "FOR (h:PlanHealth) ON (h.plan_id)",
         "CREATE INDEX plan_health_user IF NOT EXISTS "
         "FOR (h:PlanHealth) ON (h.user_id)",
+        # AgentSummary — one per (agent_name, user_id), fast lookup
+        "CREATE INDEX agent_summary_user IF NOT EXISTS "
+        "FOR (s:AgentSummary) ON (s.user_id)",
+        "CREATE INDEX agent_summary_updated IF NOT EXISTS "
+        "FOR (s:AgentSummary) ON (s.updated_at)",
+        # GoalNode — unique ID + per-user listing + status filter
+        "CREATE CONSTRAINT goal_node_id IF NOT EXISTS "
+        "FOR (g:GoalNode) REQUIRE g.id IS UNIQUE",
+        "CREATE INDEX goal_node_user IF NOT EXISTS "
+        "FOR (g:GoalNode) ON (g.user_id)",
+        "CREATE INDEX goal_node_status IF NOT EXISTS "
+        "FOR (g:GoalNode) ON (g.status)",
     ]
     for stmt in statements:
         try:
