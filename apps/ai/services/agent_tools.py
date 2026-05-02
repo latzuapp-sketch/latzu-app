@@ -2360,15 +2360,20 @@ class ToolExecutor:
         }
 
     async def _generate_proactive_insight(self, args: dict) -> dict:
-        from apps.ai.services.study_notifications import create_notification
+        from apps.ai.services.organizer import create_agent_actions
         if not self.user_id:
             return {"error": "User not authenticated"}
         message = args.get("message", "")
         insight_type = args.get("insight_type", "insight")
         if not message:
             return {"error": "message is required"}
-        nid = await create_notification(self.user_id, message, insight_type)
-        return {"notification_id": nid, "created": True}
+        ids = await create_agent_actions(self.user_id, [{
+            "type": insight_type if insight_type in {"insight", "reminder", "nudge", "celebration", "redirect"} else "insight",
+            "message": message,
+            "visibility": "ambient",
+            "deliver_at": "now",
+        }])
+        return {"action_id": ids[0] if ids else None, "created": bool(ids)}
 
     async def _generate_task_content(self, args: dict) -> dict:
         from apps.ai.services.study_content import generate_content_for_task

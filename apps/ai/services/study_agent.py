@@ -20,11 +20,6 @@ from typing import Any
 from apps.ai.models.chat import AgentAction, ChatEvent, SendMessageResponse
 from apps.ai.services.agent_tools import ToolExecutor
 from apps.ai.services.memory import get_user_context_string, update_user_context_from_session
-from apps.ai.services.study_notifications import (
-    generate_proactive_notifications,
-    get_notifications,
-    should_generate_notifications,
-)
 from apps.ai.services.study_outcomes import get_outcomes_for_user, get_plan_performance_summary
 from core.db import run_query, run_write
 
@@ -273,10 +268,8 @@ async def send_study_message(
 
     await _save_study_message(session_id, "assistant", reply)
 
-    # Background: generate proactive notifications if enough time has passed
+    # Background memory update
     if user_id:
-        asyncio.create_task(_maybe_generate_notifications(user_id, user_profile or {}))
-        # Background memory update
         all_msgs = history + [
             {"role": "user", "content": user_message},
             {"role": "assistant", "content": reply},
@@ -291,40 +284,6 @@ async def send_study_message(
         actions=actions,
         quick_replies=[],
     )
-
-
-async def _maybe_generate_notifications(user_id: str, user_profile: dict) -> None:
-    """Generate proactive notifications in the background if due."""
-    try:
-        if not await should_generate_notifications(user_id):
-            return
-
-        from apps.ai.services.agent_tools import ToolExecutor as _TE
-        executor = _TE(user_id=user_id)
-        progress = await executor._get_learning_progress({})
-        predictions = await executor._get_study_predictions({})
-
-        from apps.ai.services.memory import get_user_context
-        memory = await get_user_context(user_id)
-
-        # Simple performance summary (global, not per-plan)
-        performance = {
-            "completion_pct": predictions.get("completion_rate", 0),
-            "avg_quiz_score": None,
-            "quiz_sessions": 0,
-            "flashcard_sessions": 0,
-        }
-
-        upcoming_tasks = predictions.get("upcoming_tasks", [])
-        notifs = await generate_proactive_notifications(
-            user_id, progress, performance, upcoming_tasks, memory
-        )
-        for n in notifs:
-            from apps.ai.services.study_notifications import create_notification
-            await create_notification(user_id, n["message"], n["type"])
-
-    except Exception as exc:
-        logger.warning("Background notification generation failed for user %s: %s", user_id, exc)
 
 
 async def _safe_update_memory(user_id: str, msgs: list[dict], profile: dict) -> None:
@@ -469,7 +428,6 @@ async def stream_study_message(
     await _save_study_message(session_id, "assistant", reply)
 
     if user_id:
-        asyncio.create_task(_maybe_generate_notifications(user_id, user_profile or {}))
         all_msgs = history + [
             {"role": "user", "content": user_message},
             {"role": "assistant", "content": reply},

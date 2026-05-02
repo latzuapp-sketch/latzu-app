@@ -22,7 +22,6 @@ from apps.ai.graphql.types import (
     RecordOutcomeResult,
     SendMessageResult,
     StudyContentGQL,
-    StudyNotificationGQL,
     ToolCallGQL,
     UserMemoryGQL,
     WorkspaceOrganizeResultGQL,
@@ -840,13 +839,6 @@ class Mutation:
             )
         )
         return RecordOutcomeResult(outcome_id=outcome_id, recorded=True)
-
-    @strawberry.mutation(description="Mark all study notifications as read")
-    async def mark_notifications_read(self, info: Info) -> DeleteResult:
-        from apps.ai.services.study_notifications import mark_all_read
-        user_id = require_user(info).user_id
-        count = await mark_all_read(user_id)
-        return DeleteResult(success=True, message=f"{count} notifications marked read")
 
     # ─── Quick Capture ────────────────────────────────────────────────────────
 

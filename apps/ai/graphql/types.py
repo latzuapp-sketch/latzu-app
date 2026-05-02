@@ -296,16 +296,6 @@ class PersonalizationResult:
 # ─── Study agent types ────────────────────────────────────────────────────────
 
 @strawberry.type
-class StudyNotificationGQL:
-    id: str
-    message: str
-    type: str          # insight | reminder | achievement | prediction | adapt
-    action: Optional[str] = None   # JSON string with {label, route}
-    read: bool
-    created_at: str
-
-
-@strawberry.type
 class RecordOutcomeResult:
     outcome_id: str
     recorded: bool

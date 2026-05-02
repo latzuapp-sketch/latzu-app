@@ -31,7 +31,6 @@ from apps.ai.graphql.types import (
     SerendipityNodeGQL,
     SessionHistoryResult,
     StudyContentGQL,
-    StudyNotificationGQL,
     UserMemoryGQL,
     UserModelGQL,
     UserStatsGQL,
@@ -651,28 +650,6 @@ class Query:
             active_plans=result["active_plans"],
             generated_at=result["generated_at"],
         )
-
-    @strawberry.field(description="Fetch study notifications for the current user")
-    async def study_notifications(
-        self,
-        info: strawberry.types.Info,
-        unread_only: bool = False,
-        limit: int = 20,
-    ) -> list[StudyNotificationGQL]:
-        from apps.ai.services.study_notifications import get_notifications
-        user_id = require_user(info).user_id
-        notifs = await get_notifications(user_id, unread_only=unread_only, limit=limit)
-        return [
-            StudyNotificationGQL(
-                id=n["id"],
-                message=n["message"],
-                type=n["type"],
-                action=str(n["action"]) if n.get("action") else None,
-                read=bool(n["read"]),
-                created_at=n["created_at"],
-            )
-            for n in notifs
-        ]
 
     @strawberry.field(description="Get pre-generated content for a task (quiz questions, flashcard deck, lesson)")
     async def task_content(
