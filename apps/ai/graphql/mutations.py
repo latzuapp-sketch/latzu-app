@@ -715,15 +715,14 @@ class Mutation:
         cards = await generate_cards_from_node(node_id, deck_id, count)
         return [FlashcardGQL(**c) for c in cards]
 
-    # ─── Study Agent ──────────────────────────────────────────────────────────
+    # ─── Study Agent (now scope="study" on the unified runner) ───────────────
 
-    @strawberry.mutation(description="Send a message to the specialized iterative study plan agent")
+    @strawberry.mutation(description="Send a message with study scope (planning page). Routes through the unified agent with study-aware prompt addition.")
     async def study_agent_message(
         self,
         input: StudyAgentInput,
         info: Info,
     ) -> SendMessageResult:
-        from apps.ai.services.study_agent import send_study_message
         current_user = require_user(info)
         user_id: str = current_user.user_id
         user_profile: Optional[dict] = None
@@ -737,11 +736,12 @@ class Mutation:
                 "goals": up.goals or [],
                 "interests": up.interests or [],
             }
-        result = await send_study_message(
+        result = await chat_service.send_message(
             user_message=input.message,
             session_id=input.session_id,
             user_id=user_id,
             user_profile=user_profile,
+            scope="study",
         )
         return SendMessageResult(
             session_id=result.session_id,

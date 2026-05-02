@@ -84,6 +84,34 @@ Cuando haya contexto del grafo de conocimiento, úsalo para respuestas fundament
 IMPORTANTE — FECHAS: Usa siempre la fecha actual del contexto del sistema para calcular fechas reales. Nunca inventes fechas."""
 
 
+# Scope-specific guidance appended to the base prompt based on which page the
+# user is currently on. Same agent, adaptive tone — Option B from the M2 plan.
+
+_SCOPE_GUIDANCE: dict[str, str] = {
+    "chat": "",  # Default — no extra guidance, base prompt handles general chat.
+
+    "study": """── CONTEXTO ACTUAL: PÁGINA DE ESTUDIO ──
+El usuario está en /planning. Está pensando activamente en estudiar / planear.
+Cuando mencione cualquier tema o intención de aprender:
+• Llama create_study_plan INMEDIATAMENTE como primera acción (sin preguntas previas).
+• Si falta info, usa defaults: principiante, lun-mar-mié-jue-vie, 1h/día, 3 meses.
+• Tras crear el plan, llama generate_task_content con el ID de la PRIMERA tarea.
+Cuando reporte un resultado (quiz, flashcards, lectura) → llama record_study_outcome.
+Cuando pregunte cómo va → llama get_learning_progress + get_study_predictions.
+Cuando detectes problemas (quiz <60%, atrasos) → llama adapt_plan_tasks con el cambio.""",
+
+    "workspace": """── CONTEXTO ACTUAL: WORKSPACE ──
+El usuario está organizando un workspace. Sé conciso y orientado a acciones estructurales:
+mover páginas, crear secciones, etiquetar, archivar. No te pongas conversacional —
+propón cambios concretos con get_workspace_pages + create_workspace_page.""",
+}
+
+
+def _scope_addition(scope: str) -> str:
+    """Return scope-specific guidance to append to the base system prompt."""
+    return _SCOPE_GUIDANCE.get(scope, "")
+
+
 # ─── Session management ───────────────────────────────────────────────────────
 
 async def create_session(title: str = "New chat", user_id: str | None = None) -> str:
@@ -184,14 +212,22 @@ async def _save_message(session_id: str, role: MessageRole, content: str) -> Non
 def _build_system_instruction(
     user_profile: dict[str, Any] | None,
     user_context: str,
+    scope: str = "chat",
 ) -> str:
-    """Compose a personalised system prompt from user profile + memory."""
+    """Compose a personalised system prompt from user profile + memory + scope.
+
+    `scope` ∈ {"chat", "study", "workspace"} adapts the agent's behaviour to
+    the page the user is currently on. The base prompt is the same — the
+    agent is one personality with awareness of where the user is right now.
+    """
     today = datetime.now(UTC).strftime("%Y-%m-%d")
     date_block = f"TODAY'S DATE: {today}"
+    scope_block = _scope_addition(scope)
 
     if not user_profile:
-        base = _BASE_SYSTEM_INSTRUCTION
-        parts = [base, date_block]
+        parts = [_BASE_SYSTEM_INSTRUCTION, date_block]
+        if scope_block:
+            parts.append(scope_block)
         if user_context:
             parts.append(user_context)
         return "\n\n".join(parts)
@@ -217,6 +253,8 @@ def _build_system_instruction(
     parts = [_BASE_SYSTEM_INSTRUCTION, date_block, profile_block]
     if depth_instruction:
         parts.append(f"RESPONSE STYLE: {depth_instruction}")
+    if scope_block:
+        parts.append(scope_block)
     if user_context:
         parts.append(user_context)
 
@@ -419,6 +457,7 @@ async def send_message(
     user_profile: dict[str, Any] | None = None,
     attachments: list[dict] | None = None,
     content_generation: bool = False,
+    scope: str = "chat",
 ) -> SendMessageResponse:
     session_id = await get_or_create_session(session_id, user_id=user_id)
 
@@ -469,8 +508,8 @@ async def send_message(
     if attachment_context:
         full_message += attachment_context
 
-    # Build personalised system instruction
-    system_instruction = _build_system_instruction(user_profile, user_context)
+    # Build personalised system instruction (scope-aware)
+    system_instruction = _build_system_instruction(user_profile, user_context, scope=scope)
 
     # Run the agentic loop — Gemini can call tools, we execute them, loop until text reply
     from core.config import get_settings as _get_settings
@@ -523,6 +562,7 @@ async def stream_message(
     user_profile: dict[str, Any] | None = None,
     attachments: list[dict] | None = None,
     content_generation: bool = False,
+    scope: str = "chat",
 ) -> AsyncGenerator[ChatEvent, None]:
     """Async generator that yields ChatEvents as the agent runs.
 
@@ -577,7 +617,7 @@ async def stream_message(
     if attachment_context:
         full_message += attachment_context
 
-    system_instruction = _build_system_instruction(user_profile, user_context)
+    system_instruction = _build_system_instruction(user_profile, user_context, scope=scope)
 
     # Queue used to pass tool events from the agent task to this generator
     event_queue: asyncio.Queue[ChatEvent | None] = asyncio.Queue()

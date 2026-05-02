@@ -79,8 +79,6 @@ class Subscription:
         input: StudyAgentInput,
         info: strawberry.types.Info,
     ) -> AsyncGenerator[ChatEventGQL, None]:
-        from apps.ai.services.study_agent import stream_study_message
-
         current_user = require_user(info)
         user_id: str = current_user.user_id
         user_profile: Optional[dict] = None
@@ -96,10 +94,11 @@ class Subscription:
                 "interests": up.interests or [],
             }
 
-        async for event in stream_study_message(
+        async for event in chat_service.stream_message(
             user_message=input.message,
             session_id=input.session_id,
             user_id=user_id,
             user_profile=user_profile,
+            scope="study",
         ):
             yield _to_gql(event)
