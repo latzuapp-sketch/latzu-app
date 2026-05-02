@@ -506,3 +506,31 @@ class PlanHealthGQL:
     recommendation: str = ""
     updated_at: Optional[str] = None
 
+
+
+
+@strawberry.type
+class ScheduledEventGQL:
+    """A time-based event the agent (or user) put on the calendar.
+
+    Stored as :AgentAction with type='scheduled_event' under the hood; this
+    GQL type exposes the calendar-shaped projection so the frontend doesn't
+    have to dig into the action payload.
+    """
+    id: str
+    user_id: str
+    kind: str                    # study_session | review_session | focus_block | reminder | check_in
+    title: str
+    description: str
+    scheduled_at: str            # ISO datetime when the notification fires
+    duration_minutes: Optional[int] = None
+    reminder_minutes_before: Optional[int] = None
+    status: str                  # pending | delivered | responded | cancelled
+    created_by: str              # agent | user
+    related_target_id: Optional[str] = None
+    snoozed_count: int = 0
+    channels: list[str] = strawberry.field(default_factory=list)   # push | whatsapp | email
+    delivered_via: str = "{}"    # JSON: {channel: {sent_at, success, error?}}
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
+    delivered_at: Optional[str] = None

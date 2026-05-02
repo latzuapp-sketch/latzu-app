@@ -753,6 +753,100 @@ _TOOL_SCHEMAS: list[dict] = [
             "required": ["workspace_id", "title"],
         },
     },
+    {
+        "name": "schedule_event",
+        "description": (
+            "Put a future event on the user's calendar so they get a notification at that time. "
+            "Use this whenever you commit the user to a study session, a review, a focus block, "
+            "or a follow-up check-in. The user gets a push notification at the scheduled time "
+            "with options: Empezar / +15 min / Saltar. "
+            "ALWAYS prefer this over a passive 'reminder' — schedule the actual block of time."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "kind": {
+                    "type": "string",
+                    "description": (
+                        "Event kind: 'study_session' (timed study on a topic), "
+                        "'review_session' (SRS review of due cards), 'focus_block' (deep work), "
+                        "'reminder' (single ping, no duration), 'check_in' (agent asks how a goal is going)."
+                    ),
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Short title shown in the notification (≤80 chars). E.g. 'Estudia OSPF'.",
+                },
+                "description": {
+                    "type": "string",
+                    "description": "Optional one-sentence context for the user when the notification fires.",
+                },
+                "when_iso": {
+                    "type": "string",
+                    "description": (
+                        "Absolute ISO8601 datetime when the event fires (e.g. '2026-05-03T19:00:00-05:00'). "
+                        "Must be in the future. If the user said something relative like 'mañana 7pm', "
+                        "convert it to an absolute timestamp before calling."
+                    ),
+                },
+                "duration_minutes": {
+                    "type": "integer",
+                    "description": "How long the session should last (default 25 = one Pomodoro). Ignored for 'reminder'.",
+                },
+                "reminder_minutes_before": {
+                    "type": "integer",
+                    "description": "Optional pre-notification N minutes before. Use sparingly.",
+                },
+                "related_target_id": {
+                    "type": "string",
+                    "description": "Optional ID of a plan, task, goal, or knowledge node this event relates to.",
+                },
+                "channels": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "Delivery channels (you choose based on importance and time). Options: "
+                        "'push' = Socket.IO real-time only when the user has the app open. "
+                        "'whatsapp' = pushed to the user's phone (use for time-sensitive things they'd miss). "
+                        "'email' = sent to their inbox (use for non-urgent reminders + summaries). "
+                        "Combine if needed. Default: ['push'] if you don't specify. "
+                        "Examples: a study session 30min from now → ['push']; "
+                        "a study session at 7am tomorrow → ['push', 'whatsapp']; "
+                        "a weekly check-in → ['push', 'email']."
+                    ),
+                },
+            },
+            "required": ["kind", "title", "when_iso"],
+        },
+    },
+    {
+        "name": "list_upcoming_events",
+        "description": (
+            "List events the agent has already scheduled for the user (or that the user scheduled themselves). "
+            "Use this BEFORE scheduling a new event to avoid double-booking the same slot."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "days_ahead": {
+                    "type": "integer",
+                    "description": "How many days into the future to look (default 7).",
+                },
+            },
+            "required": [],
+        },
+    },
+    {
+        "name": "cancel_event",
+        "description": "Cancel a previously scheduled event. Use this when the user explicitly asks to cancel.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "event_id": {"type": "string", "description": "ID returned from schedule_event."},
+            },
+            "required": ["event_id"],
+        },
+    },
 ]
 
 
@@ -812,6 +906,8 @@ _STUDY_AGENT_TOOL_NAMES = {
     "create_project", "create_board", "create_board_list",
     "move_task", "comment_task", "link_tasks", "watch_task",
     "summarize_project_status", "prioritize_board",
+    # scheduling — study scope is the primary user
+    "schedule_event", "list_upcoming_events", "cancel_event",
 }
 
 
@@ -968,6 +1064,12 @@ class ToolExecutor:
                     return await self._generate_proactive_insight(args)
                 case "generate_task_content":
                     return await self._generate_task_content(args)
+                case "schedule_event":
+                    return await self._schedule_event(args)
+                case "list_upcoming_events":
+                    return await self._list_upcoming_events(args)
+                case "cancel_event":
+                    return await self._cancel_event(args)
                 case _:
                     return {"error": f"Unknown tool: {tool_name}"}
         except Exception as exc:
@@ -2387,3 +2489,70 @@ class ToolExecutor:
             user_id=self.user_id,
             adaptation_notes=args.get("adaptation_notes"),
         )
+
+    # ── Scheduling tools ────────────────────────────────────────────────────────
+
+    async def _schedule_event(self, args: dict) -> dict:
+        from apps.ai.services import scheduler
+        if not self.user_id:
+            return {"error": "User not authenticated"}
+        kind = args.get("kind", "")
+        title = args.get("title", "")
+        when_iso = args.get("when_iso", "")
+        if not kind or not title or not when_iso:
+            return {"error": "kind, title, and when_iso are required"}
+        try:
+            event = await scheduler.schedule_event(
+                user_id=self.user_id,
+                kind=kind,
+                title=title,
+                when_iso=when_iso,
+                description=args.get("description", ""),
+                duration_minutes=args.get("duration_minutes"),
+                reminder_minutes_before=args.get("reminder_minutes_before"),
+                related_target_id=args.get("related_target_id"),
+                created_by="agent",
+                channels=args.get("channels"),
+            )
+            return {
+                "scheduled": True,
+                "event_id": event["id"],
+                "scheduled_at": event["scheduled_at"],
+                "kind": event["kind"],
+                "title": event["title"],
+                "channels": event["channels"],
+            }
+        except ValueError as exc:
+            return {"error": str(exc)}
+
+    async def _list_upcoming_events(self, args: dict) -> dict:
+        from apps.ai.services import scheduler
+        if not self.user_id:
+            return {"error": "User not authenticated"}
+        days_ahead = int(args.get("days_ahead") or 7)
+        events = await scheduler.list_upcoming(self.user_id, days_ahead=days_ahead, limit=50)
+        return {
+            "count": len(events),
+            "events": [
+                {
+                    "id": e["id"],
+                    "kind": e["kind"],
+                    "title": e["title"],
+                    "scheduled_at": e["scheduled_at"],
+                    "duration_minutes": e["duration_minutes"],
+                    "status": e["status"],
+                }
+                for e in events
+            ],
+        }
+
+    async def _cancel_event(self, args: dict) -> dict:
+        from apps.ai.services import scheduler
+        if not self.user_id:
+            return {"error": "User not authenticated"}
+        event_id = args.get("event_id", "")
+        if not event_id:
+            return {"error": "event_id is required"}
+        ok = await scheduler.cancel_event(event_id, self.user_id)
+        return {"cancelled": ok}
+

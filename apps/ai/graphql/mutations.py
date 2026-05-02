@@ -20,6 +20,7 @@ from apps.ai.graphql.types import (
     RecommendationGQL,
     RecordInteractionResult,
     RecordOutcomeResult,
+    ScheduledEventGQL,
     SendMessageResult,
     StudyContentGQL,
     ToolCallGQL,
@@ -1060,4 +1061,82 @@ class Mutation:
         return DeleteResult(
             success=True,
             message=f"Respuesta registrada para goal {result.get('goal_id', '')}",
+        )
+
+    # ─── Scheduling ───────────────────────────────────────────────────────────
+
+    @strawberry.mutation(description="Schedule a future event (study session, focus block, reminder, check-in)")
+    async def schedule_event(
+        self,
+        info: Info,
+        kind: str,
+        title: str,
+        when_iso: str,
+        description: str = "",
+        duration_minutes: Optional[int] = None,
+        reminder_minutes_before: Optional[int] = None,
+        related_target_id: Optional[str] = None,
+        channels: Optional[list[str]] = None,
+    ) -> ScheduledEventGQL:
+        import json as _json
+        from apps.ai.services import scheduler
+        user_id = require_user(info).user_id
+        e = await scheduler.schedule_event(
+            user_id=user_id,
+            kind=kind,
+            title=title,
+            when_iso=when_iso,
+            description=description,
+            duration_minutes=duration_minutes,
+            reminder_minutes_before=reminder_minutes_before,
+            related_target_id=related_target_id,
+            created_by="user",
+            channels=channels,
+        )
+        return ScheduledEventGQL(
+            id=e["id"], user_id=e["user_id"], kind=e["kind"], title=e["title"],
+            description=e["description"], scheduled_at=e["scheduled_at"],
+            duration_minutes=e["duration_minutes"],
+            reminder_minutes_before=e["reminder_minutes_before"],
+            status=e["status"], created_by=e["created_by"],
+            related_target_id=e["related_target_id"],
+            snoozed_count=int(e["snoozed_count"] or 0),
+            channels=e.get("channels", []),
+            delivered_via=_json.dumps(e.get("delivered_via", {}), ensure_ascii=False),
+            created_at=e["created_at"], updated_at=e["updated_at"],
+            delivered_at=e["delivered_at"],
+        )
+
+    @strawberry.mutation(description="Cancel a previously scheduled event")
+    async def cancel_scheduled_event(self, info: Info, event_id: str) -> DeleteResult:
+        from apps.ai.services import scheduler
+        user_id = require_user(info).user_id
+        ok = await scheduler.cancel_event(event_id, user_id)
+        return DeleteResult(success=ok, deleted_id=event_id if ok else None)
+
+    @strawberry.mutation(description="Snooze a scheduled event by N minutes (default 15)")
+    async def snooze_scheduled_event(
+        self,
+        info: Info,
+        event_id: str,
+        minutes: int = 15,
+    ) -> Optional[ScheduledEventGQL]:
+        import json as _json
+        from apps.ai.services import scheduler
+        user_id = require_user(info).user_id
+        e = await scheduler.snooze_event(event_id, user_id, minutes=minutes)
+        if not e:
+            return None
+        return ScheduledEventGQL(
+            id=e["id"], user_id=e["user_id"], kind=e["kind"], title=e["title"],
+            description=e["description"], scheduled_at=e["scheduled_at"],
+            duration_minutes=e["duration_minutes"],
+            reminder_minutes_before=e["reminder_minutes_before"],
+            status=e["status"], created_by=e["created_by"],
+            related_target_id=e["related_target_id"],
+            snoozed_count=int(e["snoozed_count"] or 0),
+            channels=e.get("channels", []),
+            delivered_via=_json.dumps(e.get("delivered_via", {}), ensure_ascii=False),
+            created_at=e["created_at"], updated_at=e["updated_at"],
+            delivered_at=e["delivered_at"],
         )

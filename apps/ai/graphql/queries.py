@@ -27,6 +27,7 @@ from apps.ai.graphql.types import (
     LifeAreaGQL,
     PlanHealthGQL,
     RecommendationGQL,
+    ScheduledEventGQL,
     SearchResultItemGQL,
     SerendipityNodeGQL,
     SessionHistoryResult,
@@ -701,6 +702,44 @@ class Query:
                 was_effective=r.get("was_effective"),
                 created_at=r.get("created_at", ""),
                 updated_at=r.get("updated_at", ""),
+            )
+            for r in rows
+        ]
+
+    @strawberry.field(description="Upcoming scheduled events (study sessions, reviews, focus blocks, reminders)")
+    async def upcoming_events(
+        self,
+        user_id: str,
+        days_ahead: int = 7,
+        include_past_unfired: bool = True,
+        limit: int = 50,
+    ) -> list[ScheduledEventGQL]:
+        from apps.ai.services import scheduler
+        rows = await scheduler.list_upcoming(
+            user_id,
+            days_ahead=days_ahead,
+            include_past_unfired=include_past_unfired,
+            limit=limit,
+        )
+        return [
+            ScheduledEventGQL(
+                id=r["id"],
+                user_id=r.get("user_id", user_id),
+                kind=r.get("kind", "reminder"),
+                title=r.get("title", ""),
+                description=r.get("description", ""),
+                scheduled_at=r.get("scheduled_at", ""),
+                duration_minutes=r.get("duration_minutes"),
+                reminder_minutes_before=r.get("reminder_minutes_before"),
+                status=r.get("status", "pending"),
+                created_by=r.get("created_by", "agent"),
+                related_target_id=r.get("related_target_id"),
+                snoozed_count=int(r.get("snoozed_count") or 0),
+                channels=list(r.get("channels", [])),
+                delivered_via=json.dumps(r.get("delivered_via", {}), ensure_ascii=False),
+                created_at=r.get("created_at"),
+                updated_at=r.get("updated_at"),
+                delivered_at=r.get("delivered_at"),
             )
             for r in rows
         ]

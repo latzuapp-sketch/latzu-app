@@ -770,9 +770,16 @@ async def get_agent_actions(
     if status:
         where.append("a.status = $status")
     else:
-        # Default: pending + due (deliver_at <= now)
-        where.append("a.status = 'pending'")
+        # Default: actions that still need the user's attention.
+        #   - 'pending' actions whose deliver_at has passed
+        #   - 'delivered' actions that require a response and haven't been answered
+        #     (so cron-delivered events with Empezar/Snooze/Skip stay in the bell
+        #      until the user actually clicks something)
         where.append("a.deliver_at <= $now")
+        where.append(
+            "(a.status = 'pending' OR "
+            "(a.status = 'delivered' AND a.requires_response = true AND a.user_response IS NULL))"
+        )
     if visibility:
         where.append("a.visibility = $visibility")
     where_clause = " AND ".join(where)

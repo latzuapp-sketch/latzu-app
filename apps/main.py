@@ -15,6 +15,7 @@ from strawberry.subscriptions import GRAPHQL_TRANSPORT_WS_PROTOCOL, GRAPHQL_WS_P
 
 from apps.api.graphql.mutations import Mutation as EntityMutation
 from apps.api.graphql.queries import Query as EntityQuery
+from apps.ai.routers.cron import router as cron_router
 from apps.ai.routers.files import router as files_router
 from apps.ai.routers.tts import router as tts_router
 from apps.api.routers.auth import router as auth_router
@@ -249,6 +250,7 @@ _fastapi_app.include_router(auth_router)
 _fastapi_app.include_router(billing_router)
 _fastapi_app.include_router(tts_router)
 _fastapi_app.include_router(files_router, prefix="/api")
+_fastapi_app.include_router(cron_router)
 
 
 @_fastapi_app.get("/health", tags=["health"])
@@ -264,6 +266,10 @@ sio = socketio.AsyncServer(
     logger=False,
     engineio_logger=False,
 )
+
+# Make the Socket.IO server reachable from the cron router (which lives in
+# the FastAPI sub-app and otherwise has no handle on it).
+_fastapi_app.state.sio = sio
 
 
 @sio.event

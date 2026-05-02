@@ -61,6 +61,10 @@ class Settings(BaseSettings):
     stripe_price_pro_yearly: str = ""
     app_url: str = "http://localhost:3000"
 
+    # Cron — secret shared with Google Cloud Scheduler so external pings
+    # to /api/cron/* are authenticated. Generate with `openssl rand -hex 32`.
+    cron_secret: str = ""
+
     @property
     def cors_origins_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
