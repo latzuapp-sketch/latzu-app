@@ -65,6 +65,24 @@ class Settings(BaseSettings):
     # to /api/cron/* are authenticated. Generate with `openssl rand -hex 32`.
     cron_secret: str = ""
 
+    # ── WhatsApp (Meta Cloud API) ──────────────────────────────────────────
+    # Used by apps/cron/channels/whatsapp.py. Requires a WhatsApp Business
+    # account with a verified phone number and a system-user access token.
+    whatsapp_access_token: str = ""
+    whatsapp_phone_number_id: str = ""
+    whatsapp_verify_token: str = ""        # used by Meta webhook verification handshake
+    whatsapp_api_version: str = "v19.0"
+
+    # ── SMTP (email channel) ───────────────────────────────────────────────
+    # Used by apps/cron/channels/email.py. Works with any SMTP provider
+    # (Gmail with app password, Brevo, Mailgun, SendGrid, AWS SES, etc).
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_user: str = ""
+    smtp_password: str = ""
+    smtp_from: str = ""           # 'Latzu <noreply@latzu.app>'
+    smtp_use_tls: str = "true"    # "true" / "false" — STARTTLS on connect
+
     @property
     def cors_origins_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]

@@ -1,7 +1,7 @@
 """WhatsApp sender — Meta Cloud API.
 
 Uses the v19.0 messages endpoint. Requires:
-  WHATSAPP_TOKEN            — long-lived access token (Meta business)
+  WHATSAPP_ACCESS_TOKEN     — long-lived access token (Meta business)
   WHATSAPP_PHONE_NUMBER_ID  — the sending number's ID (not the phone digits)
   WHATSAPP_API_VERSION      — optional override (default 'v19.0')
 
@@ -40,7 +40,7 @@ def _format_text(action: dict[str, Any]) -> str:
 
 async def send(action: dict[str, Any], user: dict[str, Any]) -> dict[str, Any]:
     settings = get_settings()
-    token = settings.whatsapp_token
+    token = settings.whatsapp_access_token
     phone_number_id = settings.whatsapp_phone_number_id
 
     if not token or not phone_number_id:
