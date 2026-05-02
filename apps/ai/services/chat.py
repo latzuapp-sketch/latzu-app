@@ -21,7 +21,7 @@ from apps.ai.services.llm import agent_chat_turn, generate_json
 from apps.ai.services.tracing import traceable
 from apps.ai.services.memory import (
     get_user_context_string,
-    update_user_memory_from_session,
+    update_user_context_from_session,
 )
 from core.db import run_query, run_write
 
@@ -653,6 +653,6 @@ async def _safe_update_memory(
 ) -> None:
     """Wrapper that logs but never raises, so background task failures are silent."""
     try:
-        await update_user_memory_from_session(user_id, session_msgs, user_profile)
+        await update_user_context_from_session(user_id, session_msgs, user_profile)
     except Exception as exc:
         logger.warning("Background memory update failed for user %s: %s", user_id, exc)

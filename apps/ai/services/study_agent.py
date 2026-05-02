@@ -19,7 +19,7 @@ from typing import Any
 
 from apps.ai.models.chat import AgentAction, ChatEvent, SendMessageResponse
 from apps.ai.services.agent_tools import ToolExecutor
-from apps.ai.services.memory import get_user_context_string, update_user_memory_from_session
+from apps.ai.services.memory import get_user_context_string, update_user_context_from_session
 from apps.ai.services.study_notifications import (
     generate_proactive_notifications,
     get_notifications,
@@ -304,8 +304,8 @@ async def _maybe_generate_notifications(user_id: str, user_profile: dict) -> Non
         progress = await executor._get_learning_progress({})
         predictions = await executor._get_study_predictions({})
 
-        from apps.ai.services.memory import get_user_memory
-        memory = await get_user_memory(user_id)
+        from apps.ai.services.memory import get_user_context
+        memory = await get_user_context(user_id)
 
         # Simple performance summary (global, not per-plan)
         performance = {
@@ -329,7 +329,7 @@ async def _maybe_generate_notifications(user_id: str, user_profile: dict) -> Non
 
 async def _safe_update_memory(user_id: str, msgs: list[dict], profile: dict) -> None:
     try:
-        await update_user_memory_from_session(user_id, msgs, profile)
+        await update_user_context_from_session(user_id, msgs, profile)
     except Exception as exc:
         logger.warning("Background memory update failed: %s", exc)
 

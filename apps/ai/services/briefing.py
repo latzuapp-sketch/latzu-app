@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from apps.ai.services.llm import generate as llm_generate
-from apps.ai.services.memory import get_user_memory
+from apps.ai.services.memory import get_user_context
 from core.db import run_query
 
 log = logging.getLogger(__name__)
@@ -234,7 +234,7 @@ Respond ONLY with JSON:
 async def _gather_all(user_id: str):
     import asyncio
     results = await asyncio.gather(
-        get_user_memory(user_id),
+        get_user_context(user_id),
         get_due_notes_count(user_id),
         get_active_plans(user_id),
         return_exceptions=True,

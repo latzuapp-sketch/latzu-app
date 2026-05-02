@@ -34,9 +34,9 @@ from apps.ai.services import chat as chat_service
 from apps.ai.services.extraction import extract_and_save
 from apps.ai.services.memory import (
     get_recommendations,
-    get_user_memory,
+    get_user_context,
     record_node_interaction,
-    update_user_memory_from_session,
+    update_user_context_from_session,
 )
 from apps.ai.services.youtube import process_youtube_url
 from core.auth import require_user
@@ -610,9 +610,9 @@ class Mutation:
                 "goals": user_profile.goals or [],
                 "interests": user_profile.interests or [],
             }
-            await update_user_memory_from_session(user_id, all_messages, profile_dict)
+            await update_user_context_from_session(user_id, all_messages, profile_dict)
 
-        memory = await get_user_memory(user_id)
+        memory = await get_user_context(user_id)
         if not memory["summary"] and not memory["interests"]:
             return None
 

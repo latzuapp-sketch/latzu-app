@@ -39,7 +39,7 @@ from apps.ai.graphql.types import (
 from apps.ai.services import chat as chat_service
 from apps.ai.services.memory import (
     get_recommendations,
-    get_user_memory,
+    get_user_context,
     record_node_interaction,
 )
 from core.auth import require_user
@@ -515,7 +515,7 @@ class Query:
         description="Get the AI-generated learning memory/profile for a user"
     )
     async def user_memory(self, user_id: str) -> Optional[UserMemoryGQL]:
-        memory = await get_user_memory(user_id)
+        memory = await get_user_context(user_id)
         if not memory["summary"] and not memory["interests"]:
             return None
 
@@ -549,7 +549,7 @@ class Query:
                 {"uid": user_id},
             ),
             run_query(
-                "MATCH (m:UserMemory {user_id: $uid}) "
+                "MATCH (m:UserContext {user_id: $uid}) "
                 "RETURN m.session_count AS sc, m.message_count AS mc",
                 {"uid": user_id},
             ),

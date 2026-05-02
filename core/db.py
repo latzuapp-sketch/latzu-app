@@ -148,9 +148,9 @@ async def ensure_constraints() -> None:
         # Knowledge nodes — composite user+visibility (most common access pattern)
         "CREATE INDEX knowledge_node_user_visibility IF NOT EXISTS "
         "FOR (n:KnowledgeNode) ON (n.user_id, n.visibility)",
-        # UserMemory — one per user (constraint enforces uniqueness)
-        "CREATE CONSTRAINT user_memory_id IF NOT EXISTS "
-        "FOR (m:UserMemory) REQUIRE m.user_id IS UNIQUE",
+        # UserContext — unified mental model (replaces UserMemory + UserModel)
+        "CREATE CONSTRAINT user_context_user IF NOT EXISTS "
+        "FOR (m:UserContext) REQUIRE m.user_id IS UNIQUE",
         # WhatsApp — fast lookup by phone number
         "CREATE INDEX user_phone_number IF NOT EXISTS "
         "FOR (u:User) ON (u.phone_number)",
@@ -177,9 +177,6 @@ async def ensure_constraints() -> None:
         # Reflection counter — one per user
         "CREATE CONSTRAINT reflection_counter_user IF NOT EXISTS "
         "FOR (c:ReflectionCounter) REQUIRE c.user_id IS UNIQUE",
-        # UserModel — one per user (persistent agent mental model)
-        "CREATE CONSTRAINT user_model_user IF NOT EXISTS "
-        "FOR (m:UserModel) REQUIRE m.user_id IS UNIQUE",
         # LifeArea — unique per user+name
         "CREATE INDEX life_area_user IF NOT EXISTS "
         "FOR (a:LifeArea) ON (a.user_id)",

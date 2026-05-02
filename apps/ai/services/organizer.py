@@ -239,7 +239,7 @@ async def build_user_context(user_id: str, depth: str = "lightweight") -> dict[s
     workspaces_task = asyncio.create_task(_read_workspaces_with_pages(user_id))
 
     memory_task = asyncio.create_task(run_query(
-        "MATCH (m:UserMemory {user_id: $uid}) RETURN m.summary AS summary, m.interests AS interests, m.knowledge_gaps AS gaps LIMIT 1",
+        "MATCH (m:UserContext {user_id: $uid}) RETURN m.summary AS summary, m.interests AS interests, m.knowledge_gaps AS gaps LIMIT 1",
         {"uid": user_id},
     ))
 
@@ -477,12 +477,13 @@ async def _read_past_intent_outcomes(user_id: str) -> list[dict[str, Any]]:
     return rows
 
 
-# ── UserModel persistence ─────────────────────────────────────────────────────
+# ── UserContext persistence (organizer-side fields) ──────────────────────────
 
 async def get_or_create_user_model(user_id: str) -> dict[str, Any]:
-    """Return the persisted UserModel, creating an empty one if it doesn't exist."""
+    """Return the persisted UserContext (organizer slice). Backward-compat name
+    kept so callers that say "user_model" still work; it now reads :UserContext."""
     rows = await run_query(
-        "MATCH (m:UserModel {user_id: $uid}) RETURN m",
+        "MATCH (m:UserContext {user_id: $uid}) RETURN m",
         {"uid": user_id},
     )
     if rows:
@@ -512,7 +513,7 @@ async def get_or_create_user_model(user_id: str) -> dict[str, Any]:
     }
     await run_write(
         """
-        MERGE (m:UserModel {user_id: $uid})
+        MERGE (m:UserContext {user_id: $uid})
         ON CREATE SET
           m.life_areas = '[]', m.current_focus = '',
           m.long_term_goals = '[]', m.momentum_topics = '[]',
@@ -527,14 +528,14 @@ async def get_or_create_user_model(user_id: str) -> dict[str, Any]:
 
 
 async def _persist_user_model(user_id: str, model: dict[str, Any]) -> None:
-    """Write updated UserModel back to Neo4j."""
+    """Write updated organizer-side fields to the UserContext node."""
     now = datetime.now(UTC).isoformat()
     current = await get_or_create_user_model(user_id)
     version = int(current.get("model_version") or 0) + 1
 
     await run_write(
         """
-        MERGE (m:UserModel {user_id: $uid})
+        MERGE (m:UserContext {user_id: $uid})
         SET m.life_areas        = $life_areas,
             m.current_focus     = $current_focus,
             m.long_term_goals   = $long_term_goals,
