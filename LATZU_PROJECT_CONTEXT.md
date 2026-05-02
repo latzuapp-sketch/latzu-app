@@ -2,7 +2,35 @@
 
 > This file is the single source of truth for understanding the Latzu codebase.
 > Update it whenever a feature changes state. Read it at the start of every session.
-> Last updated: 2026-04-30
+> Last updated: 2026-05-01
+
+---
+
+## 0. Active Refactor — Simplification (branch: `refactor/simplification`)
+
+A simplification refactor is **in progress**. Plan: `docs/plans/2026-05-01-simplification.md`.
+
+**Done so far** (already committed on branch):
+- Deleted dead per-service entry points (`apps/api/main.py`, `apps/ai/main.py`).
+- Deleted WhatsApp router/service (`apps/api/routers/whatsapp.py`, `apps/api/services/whatsapp.py`) and `whatsapp_*` env settings — never reachable from `apps/main.py` (the live entry).
+- Deleted BKT subsystem (`apps/ai/services/learning/` directory, `apps/ai/routers/learning.py`, `scripts/seed_learning.py`) and unwired from `apps/main.py` lifespan.
+- Deleted multi-agent sub-process layer: `books_agent.py`, `planning_agent.py`, `agent_bus.py`. Master `organizer.py` now reads context directly without sub-agent overlay.
+- Deleted `agentNetworkStatus` query, `triggerAgentNetwork` mutation, `AgentSummaryGQL`, `AgentNetworkStatusGQL`, frontend `useAgentNetwork.ts`, and unused `RecommendationPanel.tsx`.
+- Deleted redundant `/knowledge` redirect page.
+- Untracked 1,584 `__pycache__/*.pyc` files and added proper `.gitignore` rules.
+- Added missing EntityType seeds (`Project`, `Board`, `BoardList`, `TaskComment`, `ActivityEvent`) so the planning page works.
+
+**Still pending** (each is a multi-hour focused refactor — see plan):
+- M1: merge `UserMemory` + `UserModel` → single `UserContext` mental-model node.
+- M2: merge `chat.py` + `study_agent.py` + `workspace_organizer.py` → one `AgentRunner` runtime.
+- M3: merge `AgentIntent` + `FocusSignal` → `AgentAction { visibility, requiresResponse }`.
+- M5: replace 6-step goal clarification state machine with flexible asking (goal as KnowledgeNode).
+- M6: collapse 3 reflection depths into one `reflect(budget)`. *(Code is already conditional on `depth` — full collapse adds little; deferred unless a real simplification emerges.)*
+- M7: merge 6 notification surfaces into one unified inbox.
+- Frontend: merge `useLibrary` + `useKnowledge` → `useGraph`; `usePlans` + `useGoals` + `usePlanning` + `usePlanHealth` → `usePlans`; `useOrganizerAgent` + `useGoals` → `useAgent`. Fold `/personalizando` into onboarding.
+- `recordInteraction` (legacy) → `trackInteraction` migration in DailyDigest.
+
+When picking up the refactor: read the plan file first, then resume from the next pending tier in dependency order.
 
 ---
 
@@ -219,7 +247,7 @@ The core knowledge storage layer — both user-generated nodes and curated book 
 | Content generation mode | ✅ Working | `contentGeneration: true` uses `content_model_name` |
 | LangSmith tracing | ✅ Working (optional) | Set `LANGCHAIN_TRACING_V2=true` |
 | Azure OpenAI as alternative provider | ✅ Working | `AI_PROVIDER=azure_openai` |
-| WhatsApp integration | ⚠️ Partial | Backend routes exist, Meta credentials in .env.template, untested in prod |
+| WhatsApp integration | ❌ Removed | Routes/services deleted in simplification refactor; Meta credentials no longer in config |
 
 ---
 
@@ -268,19 +296,16 @@ The core knowledge storage layer — both user-generated nodes and curated book 
 | Mark notifications read | ✅ Working |  |
 | Task board (Kanban) | ✅ Working | `usePlanning.ts` (26 KB hook) |
 | Week view / Calendar | ✅ Working | `WeekView.tsx`, `CalendarGrid.tsx` |
-| BKT (Bayesian Knowledge Tracing) | ⚠️ Partial | Algo in `learning/` but not wired to all task types |
+| BKT (Bayesian Knowledge Tracing) | ❌ Removed | `learning/` directory deleted in simplification refactor — was partial and not wired end-to-end |
 | Mind map view | ⚠️ Partial | `MindMap.tsx` exists but limited interactivity |
 
 ---
 
-### 5.8 Organizer Agent (Multi-Agent Intelligence Network)
+### 5.8 Organizer Agent (Reflective Synthesis)
 
-**Multi-agent architecture** (as of 2026-05-01):
-- **Master orchestrator** (`organizer.py`) — reads all sub-agent outputs + full graph analysis
-- **Books sub-agent** (`books_agent.py`) — reading pattern analysis, next-read recommendations
-- **Planning sub-agent** (`planning_agent.py`) — at-risk plan detection, capacity analysis
-- **Agent bus** (`agent_bus.py`) — `AgentSummary` nodes in Neo4j for inter-agent communication
-- All sub-agents run in parallel before deep synthesis
+**Single-agent architecture** (sub-agent layer was removed in the simplification refactor on 2026-05-01):
+- **Master organizer** (`organizer.py`) — reads context (interactions, hot nodes, notes, chat, tasks, full graph analysis, workspaces, past intent outcomes) and runs Phase 1 (UserModel synthesis) + Phase 2 (intents + signals).
+- The previous parallel sub-agents (`books_agent`, `planning_agent`) and the `AgentSummary` bus were dropped — their value was specialized prompting that can be reabsorbed into the master prompt.
 
 **Three reflection depths:**
 - `lightweight` — 8 events + 4h cooldown (quick housekeeping)
@@ -303,16 +328,16 @@ The core knowledge storage layer — both user-generated nodes and curated book 
 | `create_agent_intents()` — persist to Neo4j | ✅ Done | status=pending |
 | `apply_low_risk_intents()` — auto-apply | ✅ Done | All intent types + create_workspace_page |
 | `approve_intent()` / `dismiss_intent()` | ✅ Done | Manual user control |
-| **Multi-agent network** | ✅ Done | books_agent.py + planning_agent.py + agent_bus.py |
-| **`_dispatch_sub_agents()` — parallel sub-agent dispatch** | ✅ Done | Called at start of deep reflection |
+| **Multi-agent network** | ❌ Removed | Sub-agents (books_agent, planning_agent, agent_bus) deleted in simplification refactor — master organizer now handles all analysis directly |
+| **`_dispatch_sub_agents()` — parallel sub-agent dispatch** | ❌ Removed | Sub-agents are gone |
 | **`_read_full_graph_analysis()` — full structural graph traversal** | ✅ Done | Hubs, orphans, stale, type distribution |
 | **`_read_workspaces_with_pages()` — workspaces + existing page titles** | ✅ Done | Prevents duplicate page creation |
 | **`_read_past_intent_outcomes()` — self-observation loop** | ✅ Done | Agent reads own applied/dismissed/failed intents |
 | **`create_workspace_page` intent type + executor** | ✅ Done | Scaffolds pages inside workspaces automatically |
-| **Agent bus `AgentSummary` nodes in Neo4j** | ✅ Done | One per (agent_name, user_id), always latest |
-| **`agentNetworkStatus` GQL query** | ✅ Done | Returns all sub-agent summaries + graph health |
-| **`triggerAgentNetwork` GQL mutation** | ✅ Done | Triggers full multi-agent deep cycle |
-| **`useAgentNetwork.ts` frontend hook** | ✅ Done | `useAgentNetworkStatus` + `useTriggerAgentNetwork` |
+| **Agent bus `AgentSummary` nodes** | ❌ Removed | Sub-agents deleted in simplification refactor |
+| **`agentNetworkStatus` GQL query** | ❌ Removed | Debug-only — removed in simplification refactor |
+| **`triggerAgentNetwork` GQL mutation** | ❌ Removed | Use `triggerDeepReflection` instead |
+| **`useAgentNetwork.ts` frontend hook** | ❌ Removed | Hook deleted in simplification refactor |
 | **`FocusSignal` nodes — timed notifications** | ✅ Done | Agent-chosen deliver_at (now/morning/evening/weekly) |
 | **`queue_focus_signals()` / `get_focus_signals()`** | ✅ Done |  |
 | **`LifeArea` nodes** | ✅ Done | Auto-detected clusters, `create_life_area` intent executor |
@@ -597,7 +622,7 @@ OPTIONS {indexConfig: {`vector.dimensions`: 768, `vector.similarity_function`: '
 | `/chat` | Chat with AI (RAG, streaming, attachments) | ✅ |
 | `/study` | SRS decks, flashcard sessions, notifications | ✅ |
 | `/planning` | Task board (Kanban, week, calendar) | ✅ |
-| `/knowledge` | Knowledge graph browser (search, filter, detail) | ✅ |
+| ~~`/knowledge`~~ | Removed in simplification refactor — use `/library` and the search palette | ❌ |
 | `/library` | Book library (78 books from Neo4j) + files | ✅ |
 | `/library/[id]` | Book detail page | ✅ |
 | `/notes` | Google Keep–style notes | ✅ |
@@ -618,7 +643,7 @@ OPTIONS {indexConfig: {`vector.dimensions`: 768, `vector.similarity_function`: '
 | `useKnowledge.ts` | Knowledge node search, extraction |
 | `useLibrary.ts` | `useLibraryBooks`, `useKnowledgeNodes`, `useKnowledgeNodeDetail`, `useKnowledgeStats`, `useDeleteKnowledgeNode`, `useUpdateKnowledgeNode` |
 | `useLibraryFiles.ts` | File upload, listing, deletion |
-| `useOrganizerAgent.ts` | `useAgentIntents`, `useIntentActions`, `useTrackInteraction` ← NEW |
+| `useOrganizerAgent.ts` | `useAgentIntents`, `useIntentActions`, `useTrackInteraction`, `useFocusSignals`, `useDismissFocusSignal` |
 | `usePlans.ts` | ActionPlan CRUD |
 | `useRecommendations.ts` | Personalized recommendations |
 | `useUserProfile.ts` | Onboarding data, profile type |
@@ -707,11 +732,6 @@ STRIPE_WEBHOOK_SECRET=whsec_...
 STRIPE_PRICE_PRO_MONTHLY=price_...
 STRIPE_PRICE_PRO_YEARLY=price_...
 APP_URL=https://...
-
-# WhatsApp (optional)
-WHATSAPP_PHONE_NUMBER_ID=...
-WHATSAPP_ACCESS_TOKEN=...
-WHATSAPP_VERIFY_TOKEN=...
 
 # Observability (optional)
 LANGCHAIN_API_KEY=...

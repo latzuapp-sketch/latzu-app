@@ -1,1 +1,24 @@
 latzu-frontend/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.venv/
+venv/
+
+# Env
+.env
+.env.local
+!.env.template
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/
+
+# Build
+dist/
+build/
+*.log
