@@ -419,7 +419,6 @@ class GoalNodeGQL:
     main_blocker: str
     progress_score: float
     plan_id: str
-    clarification_step: int
     pending_question_signal_id: str
     source: str         # manual | behavior | chat
     last_activity: str

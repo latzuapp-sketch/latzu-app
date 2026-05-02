@@ -783,7 +783,6 @@ class Query:
                 main_blocker=g["main_blocker"],
                 progress_score=g["progress_score"],
                 plan_id=g["plan_id"],
-                clarification_step=g["clarification_step"],
                 pending_question_signal_id=g["pending_question_signal_id"],
                 source=g["source"],
                 last_activity=g["last_activity"],

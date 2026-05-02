@@ -4,18 +4,15 @@ Every agent exists to serve one objective: help the user achieve their goals.
 
 Architecture:
   GoalNode  — a first-class Neo4j node with lifecycle: vague → clarifying → clear → active → achieved
-  Clarification cycle  — one question per reflection, answered via bidirectional FocusSignal
-  Plan generation  — when a goal is clear, auto-generate a realistic ActionPlan
-  Effectiveness tracking  — observe if signals led to action, calibrate future behavior
+  Clarification cycle  — agent picks the most useful next question from the goal's
+                         remaining gaps, asks via inline AgentAction
+  Plan generation  — when a goal is fully clarified, auto-generate a realistic ActionPlan
+  Effectiveness tracking  — observe if AgentActions led to action, calibrate future behavior
 
-Clarification sequence (6 steps, one per reflection cycle):
-  0. why          → "¿Para qué quieres lograr esto?"
-  1. success      → "¿Cómo sabrás que lo lograste?"
-  2. deadline     → "¿Para cuándo?"
-  3. time_per_week→ "¿Cuántas horas/semana puedes dedicar?"
-  4. current_level→ "¿Cuál es tu nivel actual?"
-  5. blocker      → "¿Qué te ha frenado antes?"
-  → status becomes "clear" → plan generation triggered
+Goal "gaps" are the fields the agent still needs to know to write a real plan:
+  why, success_criteria, deadline, time_per_week, current_level, main_blocker.
+The agent decides each cycle which gap is most useful to ask about next, and
+crafts a personal question + 4-5 contextual response options. No fixed sequence.
 """
 
 from __future__ import annotations
@@ -23,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -32,89 +30,68 @@ from apps.ai.services.llm import generate_json, get_agent_model
 
 logger = logging.getLogger(__name__)
 
-# ── Clarification question definitions ───────────────────────────────────────
+# ── Gap definitions ───────────────────────────────────────────────────────────
 
-_CLARIFICATION_STEPS = [
-    {
-        "field": "why",
-        "question_template": "¿Para qué quieres {title}? Entender el porqué me ayuda a armar un plan que realmente funcione.",
-        "options": [
-            {"value": "trabajo", "label": "Para conseguir trabajo o avanzar en mi carrera"},
-            {"value": "proyecto", "label": "Para un proyecto personal o emprendimiento"},
-            {"value": "estudios", "label": "Para mis estudios o exámenes"},
-            {"value": "desarrollo", "label": "Por desarrollo personal o curiosidad"},
-            {"value": "otro", "label": "Por otro motivo (lo explicaré en chat)"},
-        ],
-    },
-    {
-        "field": "success_criteria",
-        "question_template": "¿Cómo sabrás exactamente que lograste '{title}'?",
-        "options": [
-            {"value": "poder_hacer", "label": "Cuando pueda hacer algo específico sin ayuda"},
-            {"value": "proyecto_real", "label": "Cuando termine un proyecto o producto real"},
-            {"value": "certificacion", "label": "Cuando obtenga una certificación o apruebe un examen"},
-            {"value": "trabajo", "label": "Cuando consiga el trabajo o cliente que quiero"},
-            {"value": "yo_sabre", "label": "Lo sabré cuando llegue, es más intuitivo"},
-        ],
-    },
-    {
-        "field": "deadline",
-        "question_template": "¿Para cuándo quieres tener '{title}' logrado?",
-        "options": [
-            {"value": "1_mes", "label": "En 1 mes"},
-            {"value": "3_meses", "label": "En 3 meses"},
-            {"value": "6_meses", "label": "En 6 meses"},
-            {"value": "1_ano", "label": "En 1 año"},
-            {"value": "sin_fecha", "label": "Sin fecha fija, a mi ritmo"},
-        ],
-    },
-    {
-        "field": "time_per_week",
-        "question_template": "¿Cuántas horas a la semana puedes dedicarle a '{title}' de manera realista?",
-        "options": [
-            {"value": "1-2", "label": "1–2 horas (poco tiempo, lo sé)"},
-            {"value": "3-5", "label": "3–5 horas (ritmo moderado)"},
-            {"value": "6-10", "label": "6–10 horas (comprometido)"},
-            {"value": "10+", "label": "Más de 10 horas (prioridad alta)"},
-        ],
-    },
-    {
-        "field": "current_level",
-        "question_template": "¿Cómo describirías tu nivel actual con '{title}'?",
-        "options": [
-            {"value": "cero", "label": "Cero experiencia, empiezo desde cero"},
-            {"value": "basico", "label": "Algo básico, he tocado el tema"},
-            {"value": "intermedio", "label": "Nivel intermedio, tengo bases sólidas"},
-            {"value": "avanzado_gaps", "label": "Avanzado pero con gaps específicos"},
-        ],
-    },
-    {
-        "field": "main_blocker",
-        "question_template": "¿Qué te ha frenado antes cuando intentaste avanzar en algo similar?",
-        "options": [
-            {"value": "tiempo", "label": "Falta de tiempo — siempre hay otras cosas"},
-            {"value": "inicio", "label": "No sé por dónde empezar"},
-            {"value": "motivacion", "label": "Pierdo motivación a los pocos días"},
-            {"value": "dificultad", "label": "Se pone difícil y me rindo"},
-            {"value": "primera_vez", "label": "Primera vez que lo intento, sin historial"},
-        ],
-    },
+# The fields the goal needs filled to produce a realistic plan, in roughly
+# preferred order. The agent doesn't have to follow this order — it picks
+# whichever gap is most useful to ask about next.
+_GAP_FIELDS = [
+    "why",
+    "success_criteria",
+    "deadline",
+    "time_per_week",
+    "current_level",
+    "main_blocker",
 ]
 
-_DEADLINE_MAP = {
-    "1_mes": 30,
-    "3_meses": 90,
-    "6_meses": 180,
-    "1_ano": 365,
-    "sin_fecha": 365,
+_GAP_DESCRIPTIONS = {
+    "why":              "para qué quieres lograr esto (motivación profunda)",
+    "success_criteria": "cómo sabrás exactamente que lo lograste",
+    "deadline":         "para cuándo quieres lograrlo",
+    "time_per_week":    "cuántas horas/semana puedes dedicarle de forma realista",
+    "current_level":    "tu nivel actual con el tema",
+    "main_blocker":     "qué te ha frenado antes en intentos similares",
 }
 
-_TIME_MAP = {
-    "1-2": 1.5,
-    "3-5": 4.0,
-    "6-10": 8.0,
-    "10+": 12.0,
+
+def _compute_gaps(goal: dict[str, Any]) -> list[str]:
+    """Return the list of fields still empty on the goal, in preferred order."""
+    gaps: list[str] = []
+    for field in _GAP_FIELDS:
+        value = goal.get(field)
+        if field == "time_per_week":
+            if not value or float(value or 0) <= 0:
+                gaps.append(field)
+        elif not value or str(value).strip() == "":
+            gaps.append(field)
+    return gaps
+
+
+# ── Question generation prompt ───────────────────────────────────────────────
+
+_NEXT_QUESTION_SYSTEM = """\
+You are Latzu's goal coach. The user has a goal and you need a few more facts
+to write them a realistic plan.
+
+Pick the SINGLE most useful gap to ask about next given what you already know.
+Craft ONE personal question (max 200 chars, in Spanish, warm but direct) and
+4-5 response options the user can tap.
+
+Option `value` strings should be machine-parseable hints:
+- For deadline:        "30_days", "90_days", "180_days", "365_days", "open_ended"
+- For time_per_week:   plain numbers like "1.5", "4", "8", "12"
+- For why / success_criteria / current_level / main_blocker: short slugs like
+  "career_growth", "personal_project", "intermediate", "lack_of_time"
+
+Return ONLY JSON:
+{
+  "field": "<one of the gap fields you were given>",
+  "question": "<personal question>",
+  "options": [
+    {"value": "<machine-readable>", "label": "<human-readable, max 60 chars>"}
+  ]
 }
+"""
 
 # ── System prompts ────────────────────────────────────────────────────────────
 
@@ -202,7 +179,6 @@ async def create_goal(
           why: '', success_criteria: '', deadline: '',
           time_per_week: 0.0, current_level: '', main_blocker: '',
           progress_score: 0.0, plan_id: '',
-          clarification_step: 0,
           pending_question_signal_id: '',
           source: $source,
           last_activity: $now,
@@ -241,7 +217,7 @@ async def update_goal_field(goal_id: str, field: str, value: str) -> None:
     now = datetime.now(UTC).isoformat()
     allowed = {"why", "success_criteria", "deadline", "time_per_week",
                "current_level", "main_blocker", "status", "plan_id",
-               "progress_score", "clarification_step", "pending_question_signal_id"}
+               "progress_score", "pending_question_signal_id"}
     if field not in allowed:
         return
     await run_write(
@@ -265,7 +241,6 @@ def _row_to_goal(g: dict) -> dict[str, Any]:
         "main_blocker": g.get("main_blocker", ""),
         "progress_score": float(g.get("progress_score") or 0),
         "plan_id": g.get("plan_id", ""),
-        "clarification_step": int(g.get("clarification_step") or 0),
         "pending_question_signal_id": g.get("pending_question_signal_id", ""),
         "source": g.get("source", "manual"),
         "last_activity": g.get("last_activity", ""),
@@ -277,10 +252,9 @@ def _row_to_goal(g: dict) -> dict[str, Any]:
 # ── Clarification cycle ───────────────────────────────────────────────────────
 
 async def run_clarification_cycle(user_id: str) -> int:
-    """For every goal that needs clarification, send the next question as an inline AgentAction.
-
-    Returns number of questions sent.
-    """
+    """For every goal that still has gaps, ask the most useful next question
+    as an inline AgentAction. The agent picks the question dynamically; there is
+    no fixed sequence. Returns number of questions sent."""
     goals = await get_user_goals(user_id)
     sent = 0
 
@@ -288,9 +262,7 @@ async def run_clarification_cycle(user_id: str) -> int:
         if goal["status"] not in ("vague", "clarifying"):
             continue
 
-        step = goal["clarification_step"]
-
-        # If this goal already has a pending question action, check if answered
+        # If this goal already has a pending question, wait for the user to answer
         pending_signal_id = goal["pending_question_signal_id"]
         if pending_signal_id:
             action_rows = await run_query(
@@ -298,13 +270,14 @@ async def run_clarification_cycle(user_id: str) -> int:
                 {"id": pending_signal_id},
             )
             if action_rows and action_rows[0].get("status") == "pending":
-                continue  # Still waiting for the user to answer
+                continue
 
-        if step >= len(_CLARIFICATION_STEPS):
+        gaps = _compute_gaps(goal)
+        if not gaps:
             await _finalize_clarification(user_id, goal)
             continue
 
-        action_id = await _send_clarification_question(user_id, goal, step)
+        action_id = await _send_clarification_question(user_id, goal, gaps)
         if action_id:
             await update_goal_field(goal["id"], "status", "clarifying")
             await update_goal_field(goal["id"], "pending_question_signal_id", action_id)
@@ -313,17 +286,68 @@ async def run_clarification_cycle(user_id: str) -> int:
     return sent
 
 
+async def _pick_next_question(goal: dict[str, Any], gaps: list[str]) -> dict[str, Any] | None:
+    """Ask the LLM to pick the most useful next question + craft contextual options."""
+    known = {f: goal.get(f) or "—" for f in _GAP_FIELDS}
+    gap_lines = "\n".join(f"  - {g}: {_GAP_DESCRIPTIONS[g]}" for g in gaps)
+
+    prompt = f"""Goal: "{goal['title']}"
+Original statement: {goal.get('raw_statement', '')}
+
+Already known:
+  why: {known['why']}
+  success_criteria: {known['success_criteria']}
+  deadline: {known['deadline']}
+  time_per_week: {known['time_per_week']}
+  current_level: {known['current_level']}
+  main_blocker: {known['main_blocker']}
+
+Missing fields (pick ONE):
+{gap_lines}
+
+Pick the field that, knowing what you already know, would most unblock writing
+a real plan. Craft the question + 4-5 options now."""
+
+    try:
+        result = await generate_json(
+            prompt,
+            system_instruction=_NEXT_QUESTION_SYSTEM,
+            temperature=0.3,
+            model_name=get_agent_model(),
+        )
+        if not isinstance(result, dict):
+            return None
+        if result.get("field") not in gaps:
+            return None
+        if not isinstance(result.get("question"), str) or not result["question"].strip():
+            return None
+        opts = result.get("options")
+        if not isinstance(opts, list) or len(opts) == 0:
+            return None
+        return result
+    except Exception as exc:
+        logger.warning("Could not pick next clarification question: %s", exc)
+        return None
+
+
 async def _send_clarification_question(
     user_id: str,
     goal: dict[str, Any],
-    step: int,
+    gaps: list[str],
 ) -> str | None:
-    """Create an inline AgentAction with response options for the clarification step."""
+    """Create an inline AgentAction asking the most useful next question.
+
+    The LLM picks which gap to ask about and crafts the question + options.
+    """
     from apps.ai.services.organizer import create_agent_actions
 
-    step_def = _CLARIFICATION_STEPS[step]
-    question = step_def["question_template"].format(title=goal["title"])
-    options = step_def["options"]
+    picked = await _pick_next_question(goal, gaps)
+    if not picked:
+        return None
+
+    field = picked["field"]
+    question = picked["question"]
+    options = picked["options"]
 
     action = {
         "type": "clarification_question",
@@ -334,22 +358,53 @@ async def _send_clarification_question(
         "requires_response": True,
         "response_options": options,
         "deliver_at": "now",
-        "context": json.dumps({
-            "goal_id": goal["id"],
-            "clarification_step": step,
-            "field": step_def["field"],
-        }),
+        "context": json.dumps({"goal_id": goal["id"], "field": field}),
         "related_node_ids": [],
         "payload": {
             "kind": "goal_clarification",
             "goal_id": goal["id"],
-            "step": step,
-            "field": step_def["field"],
+            "field": field,
         },
     }
 
     action_ids = await create_agent_actions(user_id, [action])
     return action_ids[0] if action_ids else None
+
+
+# ── Response value parsers (no fixed maps; pattern-based) ────────────────────
+
+_DAYS_PATTERN = re.compile(r"^(\d+)_(day|days|week|weeks|month|months|year|years)$")
+
+
+def _parse_response_value(field: str, value: str) -> str:
+    """Convert a response value into the canonical form stored on the GoalNode."""
+    if field == "time_per_week":
+        # Try direct float parse: "4", "1.5"
+        try:
+            return str(float(value))
+        except (ValueError, TypeError):
+            # Fallback: pull first number out of any string like "3-5_hours"
+            m = re.search(r"(\d+(?:\.\d+)?)", value or "")
+            return str(float(m.group(1))) if m else "4.0"
+
+    if field == "deadline":
+        if value == "open_ended":
+            return ""  # empty deadline = no fixed date
+        m = _DAYS_PATTERN.match(value or "")
+        if m:
+            n = int(m.group(1))
+            unit = m.group(2)
+            multiplier = {
+                "day": 1, "days": 1,
+                "week": 7, "weeks": 7,
+                "month": 30, "months": 30,
+                "year": 365, "years": 365,
+            }[unit]
+            target = datetime.now(UTC) + timedelta(days=n * multiplier)
+            return target.date().isoformat()
+        return value  # leave as-is; plan generator falls back to default if unparseable
+
+    return value
 
 
 async def respond_to_action(
@@ -360,8 +415,8 @@ async def respond_to_action(
 ) -> dict[str, Any]:
     """Process a user's response to an inline AgentAction (clarification question).
 
-    Updates the relevant GoalNode field and advances the clarification step.
-    Returns {"next_step": bool, "goal_id": str, "plan_generated": bool}.
+    Writes the answered field on the GoalNode, recomputes gaps, and finalizes
+    the goal if no gaps remain.
     """
     now = datetime.now(UTC).isoformat()
 
@@ -383,7 +438,6 @@ async def respond_to_action(
 
     goal_id = payload.get("goal_id")
     field = payload.get("field")
-    step = int(payload.get("step", 0))
 
     if not goal_id or not field:
         return {"error": "Missing goal context"}
@@ -395,37 +449,33 @@ async def respond_to_action(
         {"id": action_id, "resp": response_value, "now": now},
     )
 
-    # Update the goal field
-    field_value = response_label or response_value
-    if field == "time_per_week":
-        field_value = str(_TIME_MAP.get(response_value, 4.0))
-    elif field == "deadline":
-        days = _DEADLINE_MAP.get(response_value, 180)
-        target = datetime.now(UTC) + timedelta(days=days)
-        field_value = target.date().isoformat()
+    # Write the answered field on the goal
+    field_value = _parse_response_value(field, response_value)
+    # Prefer the human label for free-text fields when the response_value was a slug
+    if field not in ("time_per_week", "deadline") and response_label:
+        field_value = response_label
 
     await update_goal_field(goal_id, field, field_value)
-    await update_goal_field(goal_id, "clarification_step", str(step + 1))
     await update_goal_field(goal_id, "pending_question_signal_id", "")
 
-    # Update last_activity
     await run_write(
         "MATCH (g:GoalNode {id: $id}) SET g.last_activity = $now",
         {"id": goal_id, "now": now},
     )
 
-    # Check if clarification complete
+    # Recompute gaps; finalize if everything is filled
     plan_generated = False
-    if step + 1 >= len(_CLARIFICATION_STEPS):
-        goal = await get_goal(goal_id, user_id)
-        if goal:
+    goal = await get_goal(goal_id, user_id)
+    if goal:
+        remaining_gaps = _compute_gaps(goal)
+        if not remaining_gaps:
             await _finalize_clarification(user_id, goal)
             plan_generated = True
 
     return {
         "goal_id": goal_id,
         "field_updated": field,
-        "next_step": step + 1 < len(_CLARIFICATION_STEPS),
+        "next_step": bool(remaining_gaps) if goal else False,
         "plan_generated": plan_generated,
     }
 

@@ -1047,7 +1047,6 @@ class Mutation:
             deadline=g["deadline"], time_per_week=g["time_per_week"],
             current_level=g["current_level"], main_blocker=g["main_blocker"],
             progress_score=g["progress_score"], plan_id=g["plan_id"],
-            clarification_step=g["clarification_step"],
             pending_question_signal_id=g["pending_question_signal_id"],
             source=g["source"], last_activity=g["last_activity"],
             created_at=g["created_at"], updated_at=g["updated_at"],
