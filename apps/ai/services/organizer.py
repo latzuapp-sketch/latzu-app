@@ -3,10 +3,9 @@
 Architecture per reflection cycle:
   1. build_user_context(depth)    — gather context at appropriate depth
   2. _synthesize_world_model()    — LLM call 1: update persistent UserModel
-  3. _synthesize_actions()        — LLM call 2: produce graph intents + focus signals
-  4. create_agent_intents()       — persist intents (status=pending)
-  5. apply_low_risk_intents()     — auto-apply risk=low intents immediately
-  6. queue_focus_signals()        — persist FocusSignal nodes for delivery
+  3. _synthesize_actions()        — LLM call 2: produce a unified `actions` list
+  4. create_agent_actions()       — persist all actions to :AgentAction (status=pending)
+  5. apply_silent_actions()       — auto-apply visibility=silent actions immediately
 
 Three reflection depths (triggered by interactions.py):
   - lightweight : 8 events + 4h cooldown — quick housekeeping
@@ -86,54 +85,66 @@ Analyze everything above and return the updated model JSON."""
 _ACTIONS_SYSTEM = """You are an intelligent workspace organizer for a personal knowledge management system.
 
 You have a deep understanding of this user from their world model. Your job:
-1. Take concrete actions to improve the structure of their knowledge graph
-2. Queue focus signals — messages to send to the user at the right moment
+produce a list of AgentAction items the agent will take. Each action has a
+`visibility` field that decides where it surfaces in the user's UI.
 
-GRAPH ACTIONS — be conservative and specific:
+VISIBILITY LEVELS:
+- "silent"  — auto-applied graph mutation; user does not see this. Use for low-risk
+              structural changes (tag, link, surface_connection, archive_stale, etc.).
+- "ambient" — appears in the inbox + bell. Use for messages that don't need an
+              immediate response (insight, reminder, nudge, celebration, redirect).
+- "inline"  — appears as a question card inside the chat dock or a contextual chip
+              on a page. Use when you need a user response (clarification questions,
+              confirmation of medium-risk graph mutations).
+- "urgent"  — toast immediately + push. Use sparingly for time-critical things.
+
+ACTION TYPES — graph mutations (typically silent):
+  tag_node, link_nodes, create_workspace, create_workspace_page,
+  move_to_workspace, surface_connection, archive_stale, merge_nodes,
+  create_synthesis_node, extract_concept, create_life_area,
+  link_to_life_area, build_hierarchy, update_task_priority,
+  update_task_due, deprecate_node
+
+ACTION TYPES — user messages (typically ambient/inline/urgent):
+  reminder, insight, warning, milestone, suggestion, nudge,
+  celebration, redirect, clarification_question
+
+GRAPH ACTION CONSTRAINTS:
 - Only propose changes for node IDs that exist in the data provided
 - Never invent content; only reorganize, tag, link, synthesize, or surface existing content
-- Prefer low-risk actions; mark anything that deletes or heavily restructures as medium/high risk
+- Prefer visibility="silent" + risk="low" for routine structural work
+- Mark deletions or heavy restructures as risk="medium" or "high" with visibility="inline"
+  so the user confirms first.
 - create_workspace_page: payload = {workspace_id, title, content (markdown summary), icon (emoji)}
-  Use this to scaffold useful pages inside existing workspaces based on what the user is studying.
-  Only create if the workspace doesn't already have a similar page.
-- create_workspace: payload = {title, icon, description} — only if a clear life area lacks a workspace
+- create_workspace: payload = {title, icon, description}
 
-FOCUS SIGNALS — be direct and personal:
-- The user values honesty. If they're procrastinating, name it. If they're doing well, acknowledge it.
-- Choose delivery time wisely. Do not spam.
-- delivery_timing options:
-  * "now" — urgent, send immediately
-  * "morning" — next 8:00 AM (schedule for tomorrow morning if it's past noon)
+USER MESSAGE CONSTRAINTS:
+- Be direct and personal. If they're procrastinating, name it.
+- Pick deliver_at relative to the user's day:
+  * "now"     — urgent / immediate
+  * "morning" — next 8:00 AM
   * "evening" — next 8:00 PM
-  * "weekly" — next Sunday 9:00 PM
-
-Signal types: insight | reminder | action | nudge | celebration | redirect
+  * "weekly"  — next Sunday 9:00 PM
+- Set requires_response=true and provide response_options (array of {value, label})
+  when you need the user to pick something — for example, clarification_question.
 
 Return ONLY a JSON object with:
-- intents: array of AgentIntent objects
-- focus_signals: array of FocusSignal objects
+- actions: array of AgentAction objects
 
-AgentIntent shape:
+AgentAction shape:
 {
-  "type": one of [tag_node, link_nodes, create_workspace, create_workspace_page,
-                  move_to_workspace, surface_connection, archive_stale, merge_nodes,
-                  create_synthesis_node, extract_concept, create_life_area,
-                  link_to_life_area, build_hierarchy, update_task_priority,
-                  update_task_due, deprecate_node],
-  "title": string (max 60 chars),
+  "type": one of the types above,
+  "title": string (max 60 chars; for silent actions only — for messages, leave ""),
   "description": string (one sentence, the benefit),
+  "message": string (max 200 chars; for messages — leave "" for silent actions),
+  "visibility": "silent" | "ambient" | "inline" | "urgent",
+  "requires_response": boolean (only true for inline questions),
+  "response_options": array of {value, label}  (only when requires_response=true),
   "risk": "low" | "medium" | "high",
-  "payload": object with action-specific parameters
-}
-
-FocusSignal shape:
-{
-  "message": string (direct, personal, max 200 chars),
-  "type": "insight" | "reminder" | "action" | "nudge" | "celebration" | "redirect",
-  "delivery_timing": "now" | "morning" | "evening" | "weekly",
+  "deliver_at": "now" | "morning" | "evening" | "weekly",
   "context": string (internal reason, not shown to user),
   "related_node_ids": array of strings,
-  "action_payload": object or null (optional action the user can trigger directly)
+  "payload": object with action-specific parameters (for graph mutations)
 }"""
 
 _ACTIONS_PROMPT = """World model:
@@ -151,7 +162,7 @@ Available workspaces (id + title + existing page titles):
 Active tasks (with IDs):
 {tasks}
 
-Propose graph actions and focus signals now."""
+Propose AgentActions now."""
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────
@@ -167,22 +178,18 @@ async def run_reflection_cycle(user_id: str, depth: str = "lightweight") -> None
             await _persist_user_model(user_id, world_model)
 
         result = await _synthesize_actions(user_id, world_model, observations, context)
-        intents = result.get("intents", [])
-        signals = result.get("focus_signals", [])
+        actions = result.get("actions", [])
 
-        if intents:
-            await create_agent_intents(user_id, intents)
-            await apply_low_risk_intents(user_id)
-
-        if signals:
-            await queue_focus_signals(user_id, signals)
+        if actions:
+            await create_agent_actions(user_id, actions)
+            await apply_silent_actions(user_id)
 
         # Goal engine: clarification questions, progress updates, implicit detection
         asyncio.create_task(_run_goal_engine_cycle(user_id, depth))
 
         logger.info(
-            "%s reflection done for user %s: %d intents, %d signals",
-            depth, user_id, len(intents), len(signals),
+            "%s reflection done for user %s: %d actions",
+            depth, user_id, len(actions),
         )
     except Exception as exc:
         logger.error("Reflection cycle failed for user %s: %s", user_id, exc, exc_info=True)
@@ -453,17 +460,17 @@ async def _read_full_graph_analysis(user_id: str) -> dict[str, Any]:
 
 
 async def _read_past_intent_outcomes(user_id: str) -> list[dict[str, Any]]:
-    """Read outcomes of past agent intents for self-observation.
+    """Read outcomes of past agent actions for self-observation.
 
     The agent learns from what was applied vs. dismissed vs. failed.
     """
     rows = await run_query(
         """
-        MATCH (i:AgentIntent {user_id: $uid})
-        WHERE i.status IN ['applied', 'dismissed', 'failed']
-        RETURN i.type AS type, i.title AS title,
-               i.status AS status, i.risk AS risk, i.updated_at AS updated_at
-        ORDER BY i.updated_at DESC LIMIT 30
+        MATCH (a:AgentAction {user_id: $uid})
+        WHERE a.status IN ['applied', 'dismissed', 'failed', 'responded']
+        RETURN a.type AS type, a.title AS title,
+               a.status AS status, a.risk AS risk, a.updated_at AS updated_at
+        ORDER BY a.updated_at DESC LIMIT 30
         """,
         {"uid": user_id},
     )
@@ -604,10 +611,9 @@ async def _synthesize_actions(
     observations: list[str],
     context: dict[str, Any],
 ) -> dict[str, Any]:
-    """Phase 2 — produce graph intents and focus signals from the world model."""
+    """Phase 2 — produce a unified `actions` array from the world model."""
     hot_node_ids = [n.get("id", "") for n in context["hot_nodes"] if n.get("id")]
 
-    # Build rich workspace list with existing page titles for the LLM
     workspaces_with_pages = [
         {
             "id": w.get("id", ""),
@@ -618,7 +624,6 @@ async def _synthesize_actions(
         for w in context["workspaces"] if w.get("id")
     ]
 
-    # Add graph analysis node IDs to available pool
     graph_hub_ids = [n.get("id", "") for n in context.get("graph_analysis", {}).get("hub_nodes", []) if n.get("id")]
     graph_orphan_ids = [n.get("id", "") for n in context.get("graph_analysis", {}).get("orphan_nodes", []) if n.get("id")]
     graph_stale_ids = [n.get("id", "") for n in context.get("graph_analysis", {}).get("stale_nodes", []) if n.get("id")]
@@ -635,36 +640,47 @@ async def _synthesize_actions(
     try:
         result = await generate_json(prompt, system_instruction=_ACTIONS_SYSTEM, temperature=0.3, model_name=get_agent_model())
         if not isinstance(result, dict):
-            return {"intents": [], "focus_signals": []}
+            return {"actions": []}
 
-        intents = [i for i in (result.get("intents") or []) if _is_valid_intent(i)]
-        signals = [s for s in (result.get("focus_signals") or []) if _is_valid_signal(s)]
-        return {"intents": intents, "focus_signals": signals}
+        actions = [a for a in (result.get("actions") or []) if _is_valid_action(a)]
+        return {"actions": actions}
     except Exception as exc:
         logger.error("Action synthesis failed for user %s: %s", user_id, exc)
-        return {"intents": [], "focus_signals": []}
+        return {"actions": []}
 
 
-def _is_valid_intent(item: Any) -> bool:
-    return (
-        isinstance(item, dict)
-        and isinstance(item.get("type"), str)
-        and isinstance(item.get("title"), str)
-        and item.get("risk") in ("low", "medium", "high")
-        and isinstance(item.get("payload"), dict)
-    )
+_GRAPH_ACTION_TYPES = {
+    "tag_node", "link_nodes", "create_workspace", "create_workspace_page",
+    "move_to_workspace", "surface_connection", "archive_stale", "merge_nodes",
+    "create_synthesis_node", "extract_concept", "create_life_area",
+    "link_to_life_area", "build_hierarchy", "update_task_priority",
+    "update_task_due", "deprecate_node",
+}
+_MESSAGE_ACTION_TYPES = {
+    "reminder", "insight", "warning", "milestone", "suggestion", "nudge",
+    "celebration", "redirect", "clarification_question",
+}
 
 
-def _is_valid_signal(item: Any) -> bool:
-    return (
-        isinstance(item, dict)
-        and isinstance(item.get("message"), str)
-        and item.get("type") in ("insight", "reminder", "action", "nudge", "celebration", "redirect")
-        and item.get("delivery_timing") in ("now", "morning", "evening", "weekly")
-    )
+def _is_valid_action(item: Any) -> bool:
+    if not isinstance(item, dict):
+        return False
+    t = item.get("type")
+    if t not in _GRAPH_ACTION_TYPES and t not in _MESSAGE_ACTION_TYPES:
+        return False
+    if item.get("visibility") not in ("silent", "ambient", "inline", "urgent"):
+        return False
+    # Graph mutations must have a dict payload
+    if t in _GRAPH_ACTION_TYPES and not isinstance(item.get("payload"), dict):
+        return False
+    # User messages must have either message or description
+    if t in _MESSAGE_ACTION_TYPES:
+        if not (item.get("message") or item.get("description")):
+            return False
+    return True
 
 
-# ── FocusSignal management ────────────────────────────────────────────────────
+# ── AgentAction management (unified intent + signal) ─────────────────────────
 
 def _compute_deliver_at(timing: str) -> str:
     """Convert delivery_timing to a concrete ISO8601 timestamp."""
@@ -672,13 +688,11 @@ def _compute_deliver_at(timing: str) -> str:
     if timing == "now":
         return now.isoformat()
     if timing == "morning":
-        # Next 8am UTC-5 = 13:00 UTC
         target = now.replace(hour=13, minute=0, second=0, microsecond=0)
         if target <= now:
             target += timedelta(days=1)
         return target.isoformat()
     if timing == "evening":
-        # Next 8pm UTC-5 = 01:00 UTC next day
         target = now.replace(hour=1, minute=0, second=0, microsecond=0)
         if target <= now:
             target += timedelta(days=1)
@@ -690,139 +704,125 @@ def _compute_deliver_at(timing: str) -> str:
     return now.isoformat()
 
 
-async def queue_focus_signals(user_id: str, signals: list[dict[str, Any]]) -> list[str]:
-    """Persist FocusSignal nodes from the agent's output."""
+async def create_agent_actions(user_id: str, actions: list[dict[str, Any]]) -> list[str]:
+    """Persist AgentAction nodes from the agent's output. Replaces the prior
+    create_agent_intents + queue_focus_signals split."""
     now = datetime.now(UTC).isoformat()
-    signal_ids: list[str] = []
+    action_ids: list[str] = []
 
-    for sig in signals:
-        signal_id = str(uuid.uuid4())
-        deliver_at = _compute_deliver_at(sig.get("delivery_timing", "now"))
-
-        action_payload = sig.get("action_payload") or {}
-        # Extract response_options as a top-level field for fast frontend access
-        response_options = action_payload.get("options", []) if isinstance(action_payload, dict) else []
+    for action in actions:
+        action_id = str(uuid.uuid4())
+        deliver_at = _compute_deliver_at(action.get("deliver_at", "now"))
+        # Title fallback to message (for user-message actions)
+        title = action.get("title") or (action.get("message") or "")[:60]
+        description = action.get("description") or action.get("message") or ""
+        payload = action.get("payload") or {}
+        # If this is a user-message action, embed message into payload for delivery
+        if action.get("message"):
+            payload = {**payload, "message": action["message"], "context": action.get("context", "")}
 
         await run_write(
             """
-            CREATE (f:FocusSignal {
-              id: $id,
-              user_id: $uid,
-              message: $message,
-              type: $type,
-              deliver_at: $deliver_at,
-              context: $context,
-              related_node_ids: $related_node_ids,
-              action_payload: $action_payload,
+            CREATE (a:AgentAction {
+              id: $id, user_id: $uid,
+              type: $type, title: $title, description: $description,
+              payload: $payload,
+              visibility: $visibility,
+              requires_response: $requires_response,
               response_options: $response_options,
+              risk: $risk,
               status: 'pending',
-              created_at: $now
+              deliver_at: $deliver_at,
+              related_node_ids: $related_node_ids,
+              created_at: $now, updated_at: $now
             })
             """,
             {
-                "id": signal_id,
-                "uid": user_id,
-                "message": sig["message"],
-                "type": sig["type"],
+                "id": action_id, "uid": user_id,
+                "type": action["type"],
+                "title": title,
+                "description": description,
+                "payload": json.dumps(payload, ensure_ascii=False),
+                "visibility": action.get("visibility", "ambient"),
+                "requires_response": bool(action.get("requires_response", False)),
+                "response_options": json.dumps(action.get("response_options") or []),
+                "risk": action.get("risk", "low"),
                 "deliver_at": deliver_at,
-                "context": sig.get("context", ""),
-                "related_node_ids": json.dumps(sig.get("related_node_ids") or []),
-                "action_payload": json.dumps(action_payload),
-                "response_options": json.dumps(response_options),
+                "related_node_ids": json.dumps(action.get("related_node_ids") or []),
                 "now": now,
             },
         )
-        signal_ids.append(signal_id)
+        action_ids.append(action_id)
 
-    return signal_ids
+    return action_ids
 
 
-async def get_focus_signals(
+async def get_agent_actions(
     user_id: str,
     status: str | None = None,
-    limit: int = 20,
+    visibility: str | None = None,
+    limit: int = 50,
 ) -> list[dict[str, Any]]:
-    """Return FocusSignal nodes ready for delivery (deliver_at <= now by default)."""
+    """Return AgentAction nodes — replaces both get_agent_intents and get_focus_signals."""
     now = datetime.now(UTC).isoformat()
-    where = "WHERE f.user_id = $uid"
+    where = ["a.user_id = $uid"]
     if status:
-        where += " AND f.status = $status"
+        where.append("a.status = $status")
     else:
-        where += " AND f.status = 'pending' AND f.deliver_at <= $now"
+        # Default: pending + due (deliver_at <= now)
+        where.append("a.status = 'pending'")
+        where.append("a.deliver_at <= $now")
+    if visibility:
+        where.append("a.visibility = $visibility")
+    where_clause = " AND ".join(where)
 
     rows = await run_query(
         f"""
-        MATCH (f:FocusSignal)
-        {where}
-        RETURN f.id AS id, f.message AS message, f.type AS type,
-               f.deliver_at AS deliver_at, f.context AS context,
-               f.related_node_ids AS related_node_ids,
-               f.action_payload AS action_payload,
-               f.status AS status, f.created_at AS created_at,
-               f.response_options AS response_options,
-               f.was_effective AS was_effective,
-               f.user_response AS user_response,
-               f.responded_at AS responded_at
-        ORDER BY f.deliver_at ASC
+        MATCH (a:AgentAction)
+        WHERE {where_clause}
+        RETURN a.id AS id, a.user_id AS user_id, a.type AS type,
+               a.title AS title, a.description AS description,
+               a.payload AS payload,
+               a.visibility AS visibility,
+               a.requires_response AS requires_response,
+               a.response_options AS response_options,
+               a.risk AS risk, a.status AS status,
+               a.deliver_at AS deliver_at,
+               a.related_node_ids AS related_node_ids,
+               a.user_response AS user_response,
+               a.responded_at AS responded_at,
+               a.was_effective AS was_effective,
+               a.created_at AS created_at,
+               a.updated_at AS updated_at
+        ORDER BY a.deliver_at ASC, a.created_at DESC
         LIMIT $limit
         """,
-        {"uid": user_id, "status": status or "", "now": now, "limit": limit},
+        {"uid": user_id, "status": status or "", "now": now, "visibility": visibility or "", "limit": limit},
     )
     return rows
 
 
-async def dismiss_focus_signal(signal_id: str, user_id: str) -> bool:
+async def dismiss_action(action_id: str, user_id: str) -> bool:
     rows = await run_query(
-        "MATCH (f:FocusSignal {id: $id, user_id: $uid}) RETURN f.id AS id",
-        {"id": signal_id, "uid": user_id},
+        "MATCH (a:AgentAction {id: $id, user_id: $uid}) RETURN a.id AS id",
+        {"id": action_id, "uid": user_id},
     )
     if not rows:
         return False
     now = datetime.now(UTC).isoformat()
     await run_write(
-        "MATCH (f:FocusSignal {id: $id}) SET f.status = 'dismissed', f.updated_at = $now",
-        {"id": signal_id, "now": now},
+        "MATCH (a:AgentAction {id: $id}) SET a.status = 'dismissed', a.updated_at = $now",
+        {"id": action_id, "now": now},
     )
     return True
 
 
-# ── AgentIntent persistence ───────────────────────────────────────────────────
-
-async def create_agent_intents(user_id: str, intents: list[dict[str, Any]]) -> list[str]:
-    now = datetime.now(UTC).isoformat()
-    intent_ids: list[str] = []
-
-    for intent in intents:
-        intent_id = str(uuid.uuid4())
-        await run_write(
-            """
-            CREATE (i:AgentIntent {
-              id: $id, user_id: $uid,
-              type: $type, title: $title,
-              description: $description, risk: $risk,
-              payload: $payload, status: 'pending',
-              created_at: $now, updated_at: $now
-            })
-            """,
-            {
-                "id": intent_id, "uid": user_id,
-                "type": intent["type"], "title": intent["title"],
-                "description": intent.get("description", ""),
-                "risk": intent["risk"],
-                "payload": json.dumps(intent.get("payload", {})),
-                "now": now,
-            },
-        )
-        intent_ids.append(intent_id)
-
-    return intent_ids
-
-
-async def apply_low_risk_intents(user_id: str) -> int:
+async def apply_silent_actions(user_id: str) -> int:
+    """Auto-apply all pending visibility=silent actions. Replaces apply_low_risk_intents."""
     rows = await run_query(
         """
-        MATCH (i:AgentIntent {user_id: $uid, status: 'pending', risk: 'low'})
-        RETURN i.id AS id, i.type AS type, i.payload AS payload
+        MATCH (a:AgentAction {user_id: $uid, status: 'pending', visibility: 'silent'})
+        RETURN a.id AS id, a.type AS type, a.payload AS payload
         """,
         {"uid": user_id},
     )
@@ -831,22 +831,40 @@ async def apply_low_risk_intents(user_id: str) -> int:
     for row in rows:
         try:
             payload = json.loads(row["payload"]) if isinstance(row["payload"], str) else row["payload"]
-            success = await _execute_intent(row["type"], payload, user_id)
+            success = await _execute_action(row["type"], payload, user_id)
             status = "applied" if success else "failed"
         except Exception as exc:
-            logger.warning("Intent %s execution error: %s", row["id"], exc)
+            logger.warning("Action %s execution error: %s", row["id"], exc)
             status = "failed"
 
-        await _update_intent_status(row["id"], status)
+        await _update_action_status(row["id"], status)
         if status == "applied":
             applied += 1
 
     return applied
 
 
+async def apply_action(action_id: str, user_id: str) -> bool:
+    """Manually apply a pending action (e.g. user confirmed a medium-risk graph mutation)."""
+    rows = await run_query(
+        "MATCH (a:AgentAction {id: $id, user_id: $uid}) RETURN a.type AS type, a.payload AS payload",
+        {"id": action_id, "uid": user_id},
+    )
+    if not rows:
+        return False
+    try:
+        payload = json.loads(rows[0]["payload"]) if isinstance(rows[0]["payload"], str) else rows[0]["payload"]
+        success = await _execute_action(rows[0]["type"], payload, user_id)
+    except Exception as exc:
+        logger.warning("apply_action error: %s", exc)
+        success = False
+    await _update_action_status(action_id, "applied" if success else "failed")
+    return success
+
+
 # ── Intent executors ──────────────────────────────────────────────────────────
 
-async def _execute_intent(intent_type: str, payload: dict[str, Any], user_id: str = "") -> bool:
+async def _execute_action(intent_type: str, payload: dict[str, Any], user_id: str = "") -> bool:
     now = datetime.now(UTC).isoformat()
 
     if intent_type == "tag_node":
@@ -1088,23 +1106,6 @@ async def _execute_intent(intent_type: str, payload: dict[str, Any], user_id: st
         )
         return True
 
-    if intent_type == "queue_focus_signal":
-        if not user_id:
-            return False
-        message = payload.get("message", "")
-        if not message:
-            return False
-        signal = {
-            "message": message,
-            "type": payload.get("type", "insight"),
-            "delivery_timing": payload.get("delivery_timing", "morning"),
-            "context": payload.get("context", ""),
-            "related_node_ids": payload.get("related_node_ids", []),
-            "action_payload": payload.get("action_payload"),
-        }
-        await queue_focus_signals(user_id, [signal])
-        return True
-
     if intent_type == "create_workspace_page":
         workspace_id = payload.get("workspace_id")
         title = payload.get("title")
@@ -1182,71 +1183,16 @@ async def _execute_intent(intent_type: str, payload: dict[str, Any], user_id: st
         )
         return True
 
-    logger.debug("Unhandled intent type: %s", intent_type)
+    logger.debug("Unhandled action type: %s", intent_type)
     return False
 
 
-async def _update_intent_status(intent_id: str, status: str) -> None:
+async def _update_action_status(action_id: str, status: str) -> None:
     now = datetime.now(UTC).isoformat()
     await run_write(
-        "MATCH (i:AgentIntent {id: $id}) SET i.status = $status, i.updated_at = $now",
-        {"id": intent_id, "status": status, "now": now},
+        "MATCH (a:AgentAction {id: $id}) SET a.status = $status, a.updated_at = $now",
+        {"id": action_id, "status": status, "now": now},
     )
-
-
-# ── Public query helpers ──────────────────────────────────────────────────────
-
-async def get_agent_intents(
-    user_id: str,
-    status: str | None = None,
-    limit: int = 20,
-) -> list[dict[str, Any]]:
-    where = "WHERE i.user_id = $uid"
-    if status:
-        where += " AND i.status = $status"
-    rows = await run_query(
-        f"""
-        MATCH (i:AgentIntent)
-        {where}
-        RETURN i.id AS id, i.type AS type, i.title AS title,
-               i.description AS description, i.risk AS risk,
-               i.status AS status, i.payload AS payload,
-               i.created_at AS created_at
-        ORDER BY i.created_at DESC
-        LIMIT $limit
-        """,
-        {"uid": user_id, "status": status or "", "limit": limit},
-    )
-    return rows
-
-
-async def approve_intent(intent_id: str, user_id: str) -> bool:
-    rows = await run_query(
-        "MATCH (i:AgentIntent {id: $id, user_id: $uid}) RETURN i.type AS type, i.payload AS payload",
-        {"id": intent_id, "uid": user_id},
-    )
-    if not rows:
-        return False
-    payload = rows[0].get("payload", "{}")
-    if isinstance(payload, str):
-        try:
-            payload = json.loads(payload)
-        except Exception:
-            payload = {}
-    success = await _execute_intent(rows[0]["type"], payload, user_id)
-    await _update_intent_status(intent_id, "applied" if success else "failed")
-    return success
-
-
-async def dismiss_intent(intent_id: str, user_id: str) -> bool:
-    rows = await run_query(
-        "MATCH (i:AgentIntent {id: $id, user_id: $uid}) RETURN i.id AS id",
-        {"id": intent_id, "uid": user_id},
-    )
-    if not rows:
-        return False
-    await _update_intent_status(intent_id, "dismissed")
-    return True
 
 
 async def get_life_areas(user_id: str) -> list[dict[str, Any]]:

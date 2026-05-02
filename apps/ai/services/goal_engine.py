@@ -277,7 +277,7 @@ def _row_to_goal(g: dict) -> dict[str, Any]:
 # ── Clarification cycle ───────────────────────────────────────────────────────
 
 async def run_clarification_cycle(user_id: str) -> int:
-    """For every goal that needs clarification, send the next question as a FocusSignal.
+    """For every goal that needs clarification, send the next question as an inline AgentAction.
 
     Returns number of questions sent.
     """
@@ -290,26 +290,24 @@ async def run_clarification_cycle(user_id: str) -> int:
 
         step = goal["clarification_step"]
 
-        # If this goal already has a pending question signal, check if answered
+        # If this goal already has a pending question action, check if answered
         pending_signal_id = goal["pending_question_signal_id"]
         if pending_signal_id:
-            signal_rows = await run_query(
-                "MATCH (f:FocusSignal {id: $id}) RETURN f.status AS status",
+            action_rows = await run_query(
+                "MATCH (a:AgentAction {id: $id}) RETURN a.status AS status",
                 {"id": pending_signal_id},
             )
-            if signal_rows and signal_rows[0].get("status") == "pending":
+            if action_rows and action_rows[0].get("status") == "pending":
                 continue  # Still waiting for the user to answer
 
         if step >= len(_CLARIFICATION_STEPS):
-            # All questions answered — mark as clear and generate plan
             await _finalize_clarification(user_id, goal)
             continue
 
-        # Send the next clarification question
-        signal_id = await _send_clarification_question(user_id, goal, step)
-        if signal_id:
+        action_id = await _send_clarification_question(user_id, goal, step)
+        if action_id:
             await update_goal_field(goal["id"], "status", "clarifying")
-            await update_goal_field(goal["id"], "pending_question_signal_id", signal_id)
+            await update_goal_field(goal["id"], "pending_question_signal_id", action_id)
             sent += 1
 
     return sent
@@ -320,77 +318,81 @@ async def _send_clarification_question(
     goal: dict[str, Any],
     step: int,
 ) -> str | None:
-    """Create a FocusSignal with response options for the given clarification step."""
-    from apps.ai.services.organizer import queue_focus_signals
+    """Create an inline AgentAction with response options for the clarification step."""
+    from apps.ai.services.organizer import create_agent_actions
 
     step_def = _CLARIFICATION_STEPS[step]
     question = step_def["question_template"].format(title=goal["title"])
     options = step_def["options"]
 
-    signal = {
+    action = {
+        "type": "clarification_question",
+        "title": question[:60],
+        "description": question,
         "message": question,
-        "type": "action",
-        "delivery_timing": "now",
+        "visibility": "inline",
+        "requires_response": True,
+        "response_options": options,
+        "deliver_at": "now",
         "context": json.dumps({
             "goal_id": goal["id"],
             "clarification_step": step,
             "field": step_def["field"],
         }),
         "related_node_ids": [],
-        "action_payload": {
-            "type": "goal_clarification",
+        "payload": {
+            "kind": "goal_clarification",
             "goal_id": goal["id"],
             "step": step,
             "field": step_def["field"],
-            "options": options,
         },
     }
 
-    signal_ids = await queue_focus_signals(user_id, [signal])
-    return signal_ids[0] if signal_ids else None
+    action_ids = await create_agent_actions(user_id, [action])
+    return action_ids[0] if action_ids else None
 
 
-async def respond_to_signal(
-    signal_id: str,
+async def respond_to_action(
+    action_id: str,
     user_id: str,
     response_value: str,
     response_label: str = "",
 ) -> dict[str, Any]:
-    """Process a user's response to a bidirectional FocusSignal.
+    """Process a user's response to an inline AgentAction (clarification question).
 
     Updates the relevant GoalNode field and advances the clarification step.
     Returns {"next_step": bool, "goal_id": str, "plan_generated": bool}.
     """
     now = datetime.now(UTC).isoformat()
 
-    # Read the signal
     rows = await run_query(
-        "MATCH (f:FocusSignal {id: $id, user_id: $uid}) RETURN f.context AS ctx, f.status AS status",
-        {"id": signal_id, "uid": user_id},
+        "MATCH (a:AgentAction {id: $id, user_id: $uid}) "
+        "RETURN a.payload AS payload, a.status AS status",
+        {"id": action_id, "uid": user_id},
     )
     if not rows:
-        return {"error": "Signal not found"}
+        return {"error": "Action not found"}
 
     if rows[0].get("status") != "pending":
-        return {"error": "Signal already responded"}
+        return {"error": "Action already responded"}
 
-    # Parse context
     try:
-        ctx = json.loads(rows[0].get("ctx") or "{}")
+        payload = json.loads(rows[0].get("payload") or "{}")
     except Exception:
-        return {"error": "Invalid signal context"}
+        return {"error": "Invalid action payload"}
 
-    goal_id = ctx.get("goal_id")
-    field = ctx.get("field")
-    step = int(ctx.get("clarification_step", 0))
+    goal_id = payload.get("goal_id")
+    field = payload.get("field")
+    step = int(payload.get("step", 0))
 
     if not goal_id or not field:
         return {"error": "Missing goal context"}
 
-    # Mark signal as acted
+    # Mark action as responded
     await run_write(
-        "MATCH (f:FocusSignal {id: $id}) SET f.status = 'acted', f.user_response = $resp, f.responded_at = $now",
-        {"id": signal_id, "resp": response_value, "now": now},
+        "MATCH (a:AgentAction {id: $id}) "
+        "SET a.status = 'responded', a.user_response = $resp, a.responded_at = $now, a.updated_at = $now",
+        {"id": action_id, "resp": response_value, "now": now},
     )
 
     # Update the goal field
@@ -436,15 +438,16 @@ async def _finalize_clarification(user_id: str, goal: dict[str, Any]) -> None:
     # Generate plan asynchronously so we don't block the reflection cycle
     asyncio.create_task(_generate_plan_for_goal(user_id, goal["id"]))
 
-    # Send a signal to inform the user
-    from apps.ai.services.organizer import queue_focus_signals
-    await queue_focus_signals(user_id, [{
-        "message": f"Entendí tu meta: '{goal['title']}'. Estoy armando tu plan personalizado ahora.",
+    # Inform the user via an ambient AgentAction
+    from apps.ai.services.organizer import create_agent_actions
+    await create_agent_actions(user_id, [{
         "type": "insight",
-        "delivery_timing": "now",
+        "message": f"Entendí tu meta: '{goal['title']}'. Estoy armando tu plan personalizado ahora.",
+        "visibility": "ambient",
+        "deliver_at": "now",
         "context": f"goal_clarified:{goal['id']}",
         "related_node_ids": [],
-        "action_payload": {"type": "view_goal", "goal_id": goal["id"]},
+        "payload": {"action_kind": "view_goal", "goal_id": goal["id"]},
     }])
 
 
@@ -494,22 +497,24 @@ Generate the plan now."""
             return
 
         if not result.get("feasible", True):
-            # Plan not feasible — send a recalibration signal instead
-            from apps.ai.services.organizer import queue_focus_signals
-            await queue_focus_signals(user_id, [{
-                "message": f"Tu meta '{goal['title']}' necesita ajustes: {result.get('feasibility_note', 'el tiempo disponible no alcanza')}. ¿Ajustamos la fecha o las horas?",
+            # Plan not feasible — send an inline recalibration question
+            from apps.ai.services.organizer import create_agent_actions
+            await create_agent_actions(user_id, [{
                 "type": "redirect",
-                "delivery_timing": "now",
+                "message": f"Tu meta '{goal['title']}' necesita ajustes: {result.get('feasibility_note', 'el tiempo disponible no alcanza')}. ¿Ajustamos la fecha o las horas?",
+                "visibility": "inline",
+                "requires_response": True,
+                "response_options": [
+                    {"value": "extend_deadline", "label": "Extender la fecha límite"},
+                    {"value": "increase_hours", "label": "Dedicar más horas/semana"},
+                    {"value": "reduce_scope", "label": "Reducir el alcance de la meta"},
+                ],
+                "deliver_at": "now",
                 "context": f"goal_infeasible:{goal_id}",
                 "related_node_ids": [],
-                "action_payload": {
-                    "type": "recalibrate_goal",
+                "payload": {
+                    "action_kind": "recalibrate_goal",
                     "goal_id": goal_id,
-                    "options": [
-                        {"value": "extend_deadline", "label": "Extender la fecha límite"},
-                        {"value": "increase_hours", "label": "Dedicar más horas/semana"},
-                        {"value": "reduce_scope", "label": "Reducir el alcance de la meta"},
-                    ],
                 },
             }])
             return
@@ -521,15 +526,16 @@ Generate the plan now."""
             await update_goal_field(goal_id, "status", "active")
             logger.info("Plan %s created for goal %s", plan_id, goal_id)
 
-            from apps.ai.services.organizer import queue_focus_signals
+            from apps.ai.services.organizer import create_agent_actions
             total_tasks = sum(len(p.get("tasks", [])) for p in result.get("phases", []))
-            await queue_focus_signals(user_id, [{
-                "message": f"Tu plan para '{goal['title']}' está listo: {len(result.get('phases', []))} fases, {total_tasks} tareas, ~{result.get('total_hours_estimated', 0):.0f}h en total.",
+            await create_agent_actions(user_id, [{
                 "type": "celebration",
-                "delivery_timing": "now",
+                "message": f"Tu plan para '{goal['title']}' está listo: {len(result.get('phases', []))} fases, {total_tasks} tareas, ~{result.get('total_hours_estimated', 0):.0f}h en total.",
+                "visibility": "ambient",
+                "deliver_at": "now",
                 "context": f"plan_created:{plan_id}",
                 "related_node_ids": [],
-                "action_payload": {"type": "view_plan", "plan_id": plan_id},
+                "payload": {"action_kind": "view_plan", "plan_id": plan_id},
             }])
 
     except Exception as exc:
@@ -696,50 +702,51 @@ async def update_goal_progress(user_id: str) -> None:
             # Check if goal is achieved (> 95% completion)
             if score >= 95.0:
                 await update_goal_field(goal["id"], "status", "achieved")
-                from apps.ai.services.organizer import queue_focus_signals
-                await queue_focus_signals(user_id, [{
-                    "message": f"¡Lograste tu meta: '{goal['title']}'! 🎉 {done}/{total} tareas completadas.",
+                from apps.ai.services.organizer import create_agent_actions
+                await create_agent_actions(user_id, [{
                     "type": "celebration",
-                    "delivery_timing": "now",
+                    "message": f"¡Lograste tu meta: '{goal['title']}'! 🎉 {done}/{total} tareas completadas.",
+                    "visibility": "ambient",
+                    "deliver_at": "now",
                     "context": f"goal_achieved:{goal['id']}",
                     "related_node_ids": [],
-                    "action_payload": {"type": "view_goal", "goal_id": goal["id"]},
+                    "payload": {"action_kind": "view_goal", "goal_id": goal["id"]},
                 }])
 
 
 # ── Signal effectiveness tracking ─────────────────────────────────────────────
 
 async def track_signal_effectiveness(user_id: str) -> None:
-    """For signals sent 24-72h ago, check if the user acted on them.
+    """For AgentActions sent 24-72h ago, check if the user acted on them.
 
-    Marks was_effective=true if the user had related activity after the signal.
+    Marks was_effective=true if the user had related activity after the action.
     Feeds back into UserModel behavior_patterns via next reflection cycle.
     """
     window_start = (datetime.now(UTC) - timedelta(hours=72)).isoformat()
     window_end = (datetime.now(UTC) - timedelta(hours=24)).isoformat()
 
-    signals = await run_query(
+    actions = await run_query(
         """
-        MATCH (f:FocusSignal {user_id: $uid})
-        WHERE f.status IN ['sent', 'acted', 'dismissed']
-          AND f.created_at >= $start AND f.created_at <= $end
-          AND f.was_effective IS NULL
-        RETURN f.id AS id, f.status AS status, f.type AS type,
-               f.related_node_ids AS node_ids, f.created_at AS created_at
+        MATCH (a:AgentAction {user_id: $uid})
+        WHERE a.status IN ['pending', 'responded', 'dismissed', 'applied']
+          AND a.created_at >= $start AND a.created_at <= $end
+          AND a.was_effective IS NULL
+          AND a.visibility <> 'silent'
+        RETURN a.id AS id, a.status AS status, a.type AS type,
+               a.related_node_ids AS node_ids, a.created_at AS created_at
         """,
         {"uid": user_id, "start": window_start, "end": window_end},
     )
 
     now = datetime.now(UTC).isoformat()
-    for sig in signals:
+    for sig in actions:
         effective = False
 
-        if sig.get("status") == "acted":
+        if sig.get("status") in ("responded", "applied"):
             effective = True
         elif sig.get("status") == "dismissed":
             effective = False
         else:
-            # Check if user interacted with related nodes after signal was sent
             node_ids_raw = sig.get("node_ids", "[]")
             try:
                 node_ids = json.loads(node_ids_raw) if isinstance(node_ids_raw, str) else node_ids_raw
@@ -758,6 +765,6 @@ async def track_signal_effectiveness(user_id: str) -> None:
                 effective = int((activity[0].get("cnt") or 0)) > 0
 
         await run_write(
-            "MATCH (f:FocusSignal {id: $id}) SET f.was_effective = $eff, f.effectiveness_checked_at = $now",
+            "MATCH (a:AgentAction {id: $id}) SET a.was_effective = $eff, a.effectiveness_checked_at = $now",
             {"id": sig["id"], "eff": effective, "now": now},
         )

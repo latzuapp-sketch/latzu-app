@@ -7,13 +7,12 @@ from typing import Optional
 import strawberry
 
 from apps.ai.graphql.types import (
-    AgentIntentGQL,
+    AgentActionGQL,
     ChatMessageGQL,
     ChatSessionGQL,
     DailyBriefingGQL,
     DeckGQL,
     DueCountGQL,
-    FocusSignalGQL,
     FlashcardGQL,
     GoalNodeGQL,
     InteractionStatsGQL,
@@ -695,25 +694,36 @@ class Query:
 
     # ─── Organizer agent ──────────────────────────────────────────────────────
 
-    @strawberry.field(description="List AgentIntent proposals for a user (organizer agent output)")
-    async def agent_intents(
+    @strawberry.field(description="List AgentAction items for a user (unified inbox of all proactive actions)")
+    async def agent_actions(
         self,
         user_id: str,
         status: Optional[str] = None,
-        limit: int = 20,
-    ) -> list[AgentIntentGQL]:
-        from apps.ai.services.organizer import get_agent_intents
-        rows = await get_agent_intents(user_id, status=status, limit=limit)
+        visibility: Optional[str] = None,
+        limit: int = 50,
+    ) -> list[AgentActionGQL]:
+        from apps.ai.services.organizer import get_agent_actions
+        rows = await get_agent_actions(user_id, status=status, visibility=visibility, limit=limit)
         return [
-            AgentIntentGQL(
+            AgentActionGQL(
                 id=r["id"],
+                user_id=r.get("user_id", user_id),
                 type=r["type"],
-                title=r["title"],
+                title=r.get("title", ""),
                 description=r.get("description", ""),
-                risk=r["risk"],
-                status=r["status"],
                 payload=r.get("payload") or "{}",
+                visibility=r.get("visibility", "ambient"),
+                requires_response=bool(r.get("requires_response", False)),
+                response_options=r.get("response_options") or "[]",
+                risk=r.get("risk", "low"),
+                status=r.get("status", "pending"),
+                deliver_at=r.get("deliver_at", ""),
+                related_node_ids=r.get("related_node_ids") or "[]",
+                user_response=r.get("user_response"),
+                responded_at=r.get("responded_at"),
+                was_effective=r.get("was_effective"),
                 created_at=r.get("created_at", ""),
+                updated_at=r.get("updated_at", ""),
             )
             for r in rows
         ]
@@ -749,34 +759,6 @@ class Query:
             last_deep_reflection=m.get("last_deep_reflection"),
             updated_at=m.get("updated_at"),
         )
-
-    @strawberry.field(description="Focus signals queued by the organizer agent for delivery")
-    async def focus_signals(
-        self,
-        user_id: str,
-        status: Optional[str] = None,
-        limit: int = 20,
-    ) -> list[FocusSignalGQL]:
-        from apps.ai.services.organizer import get_focus_signals
-        rows = await get_focus_signals(user_id, status=status, limit=limit)
-        return [
-            FocusSignalGQL(
-                id=r["id"],
-                message=r["message"],
-                type=r["type"],
-                deliver_at=r.get("deliver_at", ""),
-                context=r.get("context", ""),
-                related_node_ids=r.get("related_node_ids") or "[]",
-                action_payload=r.get("action_payload") or "{}",
-                status=r["status"],
-                created_at=r.get("created_at", ""),
-                response_options=r.get("response_options") or "[]",
-                was_effective=r.get("was_effective"),
-                user_response=r.get("user_response"),
-                responded_at=r.get("responded_at"),
-            )
-            for r in rows
-        ]
 
     @strawberry.field(description="List GoalNodes for a user, optionally filtered by status")
     async def user_goals(

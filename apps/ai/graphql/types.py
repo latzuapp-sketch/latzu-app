@@ -44,7 +44,7 @@ class ChatEventGQL:
 
 
 @strawberry.type
-class AgentActionGQL:
+class ToolCallGQL:
     """A single tool call executed by the AI agent during a chat turn."""
     tool_name: str
     args: strawberry.scalars.JSON
@@ -57,7 +57,7 @@ class SendMessageResult:
     session_id: str
     reply: str
     sources: strawberry.scalars.JSON
-    actions: list[AgentActionGQL]
+    actions: list[ToolCallGQL]
     quick_replies: list[str] = strawberry.field(default_factory=list)
 
 
@@ -320,19 +320,46 @@ class StudyContentGQL:
     generated_at: str
 
 
-# ─── Organizer agent types ────────────────────────────────────────────────────
+# ─── Organizer agent: unified action type ────────────────────────────────────
 
 @strawberry.type
-class AgentIntentGQL:
-    """A proposed organizational action from the reflective organizer agent."""
+class AgentActionGQL:
+    """A single proactive action from the agent — graph mutation or user message.
+
+    Replaces the prior AgentIntent + FocusSignal split. One Neo4j label
+    (:AgentAction), one GQL type, one inbox.
+    """
     id: str
-    type: str           # tag_node | link_nodes | create_workspace | move_to_workspace | surface_connection | archive_stale
+    user_id: str
+    type: str
+    """Action type. Graph mutations: tag_node, link_nodes, create_workspace,
+    create_workspace_page, move_to_workspace, surface_connection, archive_stale,
+    merge_nodes, create_synthesis_node, create_life_area, link_to_life_area,
+    build_hierarchy, update_task_priority, update_task_due, deprecate_node.
+    User messages: reminder, insight, warning, milestone, suggestion, nudge,
+    celebration, redirect, clarification_question."""
     title: str
     description: str
-    risk: str           # low | medium | high
-    status: str         # pending | applied | dismissed | failed
-    payload: str        # JSON string with action-specific params
+    payload: str          # JSON string with action-specific params
+
+    visibility: str       # silent | ambient | inline | urgent
+    """Where this surfaces in the UI. silent = auto-applied graph mutation;
+    ambient = bell + inbox; inline = inside chat dock or page chip; urgent = toast."""
+
+    requires_response: bool = False
+    response_options: str = "[]"      # JSON array of {value, label}
+
+    risk: str = "low"     # low | medium | high (for graph mutations)
+    status: str           # pending | applied | dismissed | failed | responded
+    deliver_at: str       # ISO timestamp — agent-decided
+
+    related_node_ids: str = "[]"     # JSON array
+    user_response: Optional[str] = None
+    responded_at: Optional[str] = None
+    was_effective: Optional[bool] = None
+
     created_at: str
+    updated_at: str
 
 
 @strawberry.type
@@ -350,8 +377,9 @@ class RecordInteractionResult:
 
 
 @strawberry.type
-class IntentActionResult:
-    intent_id: str
+class ActionResult:
+    """Result of mutating an AgentAction (apply / dismiss / respond)."""
+    action_id: str
     success: bool
 
 
@@ -373,25 +401,6 @@ class UserModelGQL:
     model_version: int
     last_deep_reflection: Optional[str] = None
     updated_at: Optional[str] = None
-
-
-@strawberry.type
-class FocusSignalGQL:
-    """A focus notification queued by the organizer agent, with agent-chosen delivery time."""
-    id: str
-    message: str
-    type: str           # insight | reminder | action | nudge | celebration | redirect
-    deliver_at: str     # ISO8601 — agent decided
-    context: str        # internal reason (not shown to user)
-    related_node_ids: str   # JSON array
-    action_payload: str     # JSON object — optional action the user can trigger
-    status: str         # pending | sent | dismissed | acted
-    created_at: str
-    # Bidirectional signal fields (goal clarification / recalibration)
-    response_options: str = "[]"      # JSON array of {value, label} — tappable options
-    was_effective: Optional[bool] = None
-    user_response: Optional[str] = None
-    responded_at: Optional[str] = None
 
 
 @strawberry.type

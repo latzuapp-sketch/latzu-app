@@ -1,11 +1,12 @@
-"""Background notification poller — delivers FocusSignals via Socket.IO.
+"""Background notification poller — delivers AgentActions via Socket.IO.
 
-Runs every 60 seconds. Finds FocusSignal nodes where:
+Runs every 60 seconds. Finds AgentAction nodes where:
   - status = 'pending'
   - deliver_at <= now
+  - visibility != 'silent'  (silent actions are auto-applied, never delivered)
 
-Emits each due signal to the user's Socket.IO room (`user_{user_id}`) and
-marks it as 'delivered' in Neo4j so it isn't re-sent.
+Emits each due action to the user's Socket.IO room (`user_{user_id}`) and
+flips status to 'delivered' so it isn't re-sent.
 
 The poller is started in the FastAPI lifespan and uses the shared socketio.AsyncServer
 instance passed in at startup.
@@ -49,7 +50,7 @@ async def stop_notification_poller() -> None:
 async def _poll_loop(sio) -> None:
     while True:
         try:
-            await _deliver_due_signals(sio)
+            await _deliver_due_actions(sio)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -57,13 +58,13 @@ async def _poll_loop(sio) -> None:
         await asyncio.sleep(_POLL_INTERVAL_SECONDS)
 
 
-async def _deliver_due_signals(sio) -> None:
+async def _deliver_due_actions(sio) -> None:
     now = datetime.now(UTC).isoformat()
     rows = await run_query(
         """
-        MATCH (f:FocusSignal)
-        WHERE f.status = 'pending' AND f.deliver_at <= $now
-        RETURN f
+        MATCH (a:AgentAction)
+        WHERE a.status = 'pending' AND a.deliver_at <= $now AND a.visibility <> 'silent'
+        RETURN a
         LIMIT 50
         """,
         {"now": now},
@@ -74,35 +75,38 @@ async def _deliver_due_signals(sio) -> None:
 
     delivered = 0
     for row in rows:
-        signal = dict(row["f"])
-        user_id = signal.get("user_id")
-        signal_id = signal.get("id")
-        if not user_id or not signal_id:
+        action = dict(row["a"])
+        user_id = action.get("user_id")
+        action_id = action.get("id")
+        if not user_id or not action_id:
             continue
 
         try:
             await sio.emit(
-                "focus_signal",
+                "agent_action",
                 {
-                    "id": signal_id,
-                    "message": signal.get("message", ""),
-                    "type": signal.get("type", "reminder"),
-                    "deliverAt": signal.get("deliver_at"),
-                    "context": signal.get("context"),
-                    "relatedNodeIds": signal.get("related_node_ids") or [],
-                    "actionPayload": signal.get("action_payload"),
+                    "id": action_id,
+                    "type": action.get("type", "reminder"),
+                    "title": action.get("title", ""),
+                    "description": action.get("description", ""),
+                    "payload": action.get("payload"),
+                    "visibility": action.get("visibility", "ambient"),
+                    "requiresResponse": bool(action.get("requires_response", False)),
+                    "responseOptions": action.get("response_options") or "[]",
+                    "deliverAt": action.get("deliver_at"),
+                    "relatedNodeIds": action.get("related_node_ids") or "[]",
                 },
                 room=f"user_{user_id}",
             )
 
             await run_write(
-                "MATCH (f:FocusSignal {id: $id}) "
-                "SET f.status = 'delivered', f.delivered_at = $now",
-                {"id": signal_id, "now": now},
+                "MATCH (a:AgentAction {id: $id}) "
+                "SET a.status = 'delivered', a.delivered_at = $now, a.updated_at = $now",
+                {"id": action_id, "now": now},
             )
             delivered += 1
         except Exception as exc:
-            logger.warning("Failed to deliver signal %s to user %s: %s", signal_id, user_id, exc)
+            logger.warning("Failed to deliver action %s to user %s: %s", action_id, user_id, exc)
 
     if delivered:
-        logger.info("Delivered %d focus signals via Socket.IO", delivered)
+        logger.info("Delivered %d agent actions via Socket.IO", delivered)

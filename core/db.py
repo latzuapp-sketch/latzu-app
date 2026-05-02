@@ -163,25 +163,23 @@ async def ensure_constraints() -> None:
         # Interaction events — time-range queries
         "CREATE INDEX interaction_event_timestamp IF NOT EXISTS "
         "FOR (e:InteractionEvent) ON (e.timestamp)",
-        # Agent intents — per-user listing
-        "CREATE INDEX agent_intent_user IF NOT EXISTS "
-        "FOR (i:AgentIntent) ON (i.user_id)",
-        # Agent intents — status filter (pending / approved / dismissed / applied)
-        "CREATE INDEX agent_intent_status IF NOT EXISTS "
-        "FOR (i:AgentIntent) ON (i.status)",
+        # AgentAction — unified output type (replaces AgentIntent + FocusSignal)
+        "CREATE CONSTRAINT agent_action_id IF NOT EXISTS "
+        "FOR (a:AgentAction) REQUIRE a.id IS UNIQUE",
+        "CREATE INDEX agent_action_user IF NOT EXISTS "
+        "FOR (a:AgentAction) ON (a.user_id)",
+        "CREATE INDEX agent_action_status IF NOT EXISTS "
+        "FOR (a:AgentAction) ON (a.status)",
+        "CREATE INDEX agent_action_visibility IF NOT EXISTS "
+        "FOR (a:AgentAction) ON (a.visibility)",
+        "CREATE INDEX agent_action_deliver_at IF NOT EXISTS "
+        "FOR (a:AgentAction) ON (a.deliver_at)",
         # Reflection counter — one per user
         "CREATE CONSTRAINT reflection_counter_user IF NOT EXISTS "
         "FOR (c:ReflectionCounter) REQUIRE c.user_id IS UNIQUE",
         # UserModel — one per user (persistent agent mental model)
         "CREATE CONSTRAINT user_model_user IF NOT EXISTS "
         "FOR (m:UserModel) REQUIRE m.user_id IS UNIQUE",
-        # FocusSignal — unique ID + delivery index
-        "CREATE CONSTRAINT focus_signal_id IF NOT EXISTS "
-        "FOR (f:FocusSignal) REQUIRE f.id IS UNIQUE",
-        "CREATE INDEX focus_signal_user IF NOT EXISTS "
-        "FOR (f:FocusSignal) ON (f.user_id)",
-        "CREATE INDEX focus_signal_deliver_at IF NOT EXISTS "
-        "FOR (f:FocusSignal) ON (f.deliver_at)",
         # LifeArea — unique per user+name
         "CREATE INDEX life_area_user IF NOT EXISTS "
         "FOR (a:LifeArea) ON (a.user_id)",

@@ -7,13 +7,12 @@ import strawberry
 from strawberry.types import Info
 
 from apps.ai.graphql.types import (
-    AgentActionGQL,
+    ActionResult,
     DeckGQL,
     DeleteResult,
     ExtractionResult,
     FlashcardGQL,
     GoalNodeGQL,
-    IntentActionResult,
     KnowledgeNodeGQL,
     OnboardingPreviewGQL,
     PersonalizationResult,
@@ -24,6 +23,7 @@ from apps.ai.graphql.types import (
     SendMessageResult,
     StudyContentGQL,
     StudyNotificationGQL,
+    ToolCallGQL,
     UserMemoryGQL,
     WorkspaceOrganizeResultGQL,
     WorkspaceSuggestionGQL,
@@ -261,7 +261,7 @@ class Mutation:
             reply=result.reply,
             sources=result.sources,
             actions=[
-                AgentActionGQL(
+                ToolCallGQL(
                     tool_name=a.tool_name,
                     args=a.args,
                     result=a.result,
@@ -749,7 +749,7 @@ class Mutation:
             reply=result.reply,
             sources=result.sources,
             actions=[
-                AgentActionGQL(
+                ToolCallGQL(
                     tool_name=a.tool_name,
                     args=a.args,
                     result=a.result,
@@ -890,19 +890,19 @@ class Mutation:
         )
         return RecordInteractionResult(event_id=event_id, recorded=True)
 
-    @strawberry.mutation(description="Approve a pending AgentIntent and immediately execute it")
-    async def approve_intent(self, info: Info, intent_id: str) -> IntentActionResult:
-        from apps.ai.services.organizer import approve_intent as _approve
+    @strawberry.mutation(description="Apply a pending AgentAction immediately (graph mutation actions)")
+    async def apply_action(self, info: Info, action_id: str) -> ActionResult:
+        from apps.ai.services.organizer import apply_action as _apply
         user_id = require_user(info).user_id
-        success = await _approve(intent_id, user_id)
-        return IntentActionResult(intent_id=intent_id, success=success)
+        success = await _apply(action_id, user_id)
+        return ActionResult(action_id=action_id, success=success)
 
-    @strawberry.mutation(description="Dismiss a pending AgentIntent without executing it")
-    async def dismiss_intent(self, info: Info, intent_id: str) -> IntentActionResult:
-        from apps.ai.services.organizer import dismiss_intent as _dismiss
+    @strawberry.mutation(description="Dismiss a pending AgentAction without applying / responding")
+    async def dismiss_action(self, info: Info, action_id: str) -> ActionResult:
+        from apps.ai.services.organizer import dismiss_action as _dismiss
         user_id = require_user(info).user_id
-        success = await _dismiss(intent_id, user_id)
-        return IntentActionResult(intent_id=intent_id, success=success)
+        success = await _dismiss(action_id, user_id)
+        return ActionResult(action_id=action_id, success=success)
 
     @strawberry.mutation(description="Manually trigger a reflection cycle for the current user")
     async def trigger_reflection(self, info: Info) -> DeleteResult:
@@ -919,13 +919,6 @@ class Mutation:
         user_id = require_user(info).user_id
         asyncio.create_task(run_reflection_cycle(user_id, depth="deep"))
         return DeleteResult(success=True, message="Deep reflection cycle queued.")
-
-    @strawberry.mutation(description="Dismiss a FocusSignal notification")
-    async def dismiss_focus_signal(self, info: Info, signal_id: str) -> IntentActionResult:
-        from apps.ai.services.organizer import dismiss_focus_signal as _dismiss
-        user_id = require_user(info).user_id
-        success = await _dismiss(signal_id, user_id)
-        return IntentActionResult(intent_id=signal_id, success=success)
 
     @strawberry.mutation(description="Force-recompute health metrics for a specific plan")
     async def refresh_plan_health(self, info: Info, plan_id: str) -> DeleteResult:
@@ -1060,17 +1053,17 @@ class Mutation:
             created_at=g["created_at"], updated_at=g["updated_at"],
         )
 
-    @strawberry.mutation(description="Submit a response to a bidirectional FocusSignal (goal clarification, recalibration options, etc.)")
-    async def respond_to_signal(
+    @strawberry.mutation(description="Submit a response to an inline AgentAction that requires_response (e.g. goal clarification)")
+    async def respond_to_action(
         self,
         info: Info,
-        signal_id: str,
+        action_id: str,
         response_value: str,
         response_label: str = "",
     ) -> DeleteResult:
-        from apps.ai.services.goal_engine import respond_to_signal as _respond
+        from apps.ai.services.goal_engine import respond_to_action as _respond
         user_id = require_user(info).user_id
-        result = await _respond(signal_id, user_id, response_value, response_label)
+        result = await _respond(action_id, user_id, response_value, response_label)
         if "error" in result:
             return DeleteResult(success=False, message=result["error"])
         return DeleteResult(
