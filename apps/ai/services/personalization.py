@@ -119,7 +119,7 @@ async def personalize_user(
             tool_executor=executor,
             system_instruction=_SYSTEM_PROMPT,
             temperature=0.3,
-            max_tool_calls=25,
+            max_tool_calls=40,
         )
     except Exception as exc:
         logger.error("Personalization failed for user %s: %s", user_id, exc)

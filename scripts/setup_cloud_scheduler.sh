@@ -52,7 +52,7 @@
 set -euo pipefail
 
 MODE="${MODE:-job}"
-PROJECT_ID="${PROJECT_ID:-}"
+PROJECT_ID="${PROJECT_ID:-calm-photon-475200-b4}"
 REGION="${REGION:-us-central1}"
 
 if [[ -z "$PROJECT_ID" ]]; then
@@ -87,6 +87,13 @@ if [[ "$MODE" == "job" ]]; then
   )
   [[ -n "${GEMINI_API_KEY:-}" ]]            && JOB_ENVS+=("GEMINI_API_KEY=$GEMINI_API_KEY")
   [[ -n "${VERTEX_AI_PROJECT:-}" ]]         && JOB_ENVS+=("VERTEX_AI_PROJECT=$VERTEX_AI_PROJECT")
+  # Model selection — without these the job falls back to the in-code default
+  # (gemini-2.0-flash) which Google has deprecated for new users.
+  [[ -n "${AI_PROVIDER:-}" ]]               && JOB_ENVS+=("AI_PROVIDER=$AI_PROVIDER")
+  [[ -n "${AI_MODEL_NAME:-}" ]]             && JOB_ENVS+=("AI_MODEL_NAME=$AI_MODEL_NAME")
+  [[ -n "${AGENT_MODEL_NAME:-}" ]]          && JOB_ENVS+=("AGENT_MODEL_NAME=$AGENT_MODEL_NAME")
+  [[ -n "${CONTENT_MODEL_NAME:-}" ]]        && JOB_ENVS+=("CONTENT_MODEL_NAME=$CONTENT_MODEL_NAME")
+  [[ -n "${EMBEDDING_MODEL:-}" ]]           && JOB_ENVS+=("EMBEDDING_MODEL=$EMBEDDING_MODEL")
   [[ -n "${WHATSAPP_TOKEN:-}" ]]            && JOB_ENVS+=("WHATSAPP_TOKEN=$WHATSAPP_TOKEN")
   [[ -n "${WHATSAPP_PHONE_NUMBER_ID:-}" ]]  && JOB_ENVS+=("WHATSAPP_PHONE_NUMBER_ID=$WHATSAPP_PHONE_NUMBER_ID")
   [[ -n "${SMTP_HOST:-}" ]]                 && JOB_ENVS+=("SMTP_HOST=$SMTP_HOST")
@@ -141,6 +148,50 @@ if [[ "$MODE" == "job" ]]; then
       --set-env-vars="$ENVS_FLAG"
   fi
 
+  # ── Job 3: latzu-cron-classify (auto-tag KnowledgeNodes for /brain chips) ─
+  JOB_CLASSIFY="latzu-cron-classify"
+  if gcloud run jobs describe "$JOB_CLASSIFY" --project="$PROJECT_ID" --region="$REGION" >/dev/null 2>&1; then
+    echo "→ Updating existing $JOB_CLASSIFY"
+    gcloud run jobs update "$JOB_CLASSIFY" \
+      --project="$PROJECT_ID" --region="$REGION" \
+      --image="$IMAGE" \
+      --command="python" \
+      --args="-m,apps.cron.main,classify-nodes" \
+      --task-timeout=600s --memory=1Gi --cpu=1 --max-retries=1 \
+      --set-env-vars="$ENVS_FLAG"
+  else
+    echo "→ Creating $JOB_CLASSIFY"
+    gcloud run jobs create "$JOB_CLASSIFY" \
+      --project="$PROJECT_ID" --region="$REGION" \
+      --image="$IMAGE" \
+      --command="python" \
+      --args="-m,apps.cron.main,classify-nodes" \
+      --task-timeout=600s --memory=1Gi --cpu=1 --max-retries=1 \
+      --set-env-vars="$ENVS_FLAG"
+  fi
+
+  # ── Job 4: latzu-cron-mentor-pulse (proactive nudges per stale goal) ──────
+  JOB_PULSE="latzu-cron-mentor-pulse"
+  if gcloud run jobs describe "$JOB_PULSE" --project="$PROJECT_ID" --region="$REGION" >/dev/null 2>&1; then
+    echo "→ Updating existing $JOB_PULSE"
+    gcloud run jobs update "$JOB_PULSE" \
+      --project="$PROJECT_ID" --region="$REGION" \
+      --image="$IMAGE" \
+      --command="python" \
+      --args="-m,apps.cron.main,mentor-pulse" \
+      --task-timeout=900s --memory=1Gi --cpu=1 --max-retries=1 \
+      --set-env-vars="$ENVS_FLAG"
+  else
+    echo "→ Creating $JOB_PULSE"
+    gcloud run jobs create "$JOB_PULSE" \
+      --project="$PROJECT_ID" --region="$REGION" \
+      --image="$IMAGE" \
+      --command="python" \
+      --args="-m,apps.cron.main,mentor-pulse" \
+      --task-timeout=900s --memory=1Gi --cpu=1 --max-retries=1 \
+      --set-env-vars="$ENVS_FLAG"
+  fi
+
   # ── Service account that Cloud Scheduler uses to invoke the jobs ──────────
   SA_EMAIL="latzu-scheduler@${PROJECT_ID}.iam.gserviceaccount.com"
   if ! gcloud iam service-accounts describe "$SA_EMAIL" --project="$PROJECT_ID" >/dev/null 2>&1; then
@@ -150,7 +201,7 @@ if [[ "$MODE" == "job" ]]; then
       --display-name="Latzu Cloud Scheduler invoker"
   fi
   # Grant invoker on each job
-  for JOB in "$JOB_TICK" "$JOB_NIGHT"; do
+  for JOB in "$JOB_TICK" "$JOB_NIGHT" "$JOB_CLASSIFY" "$JOB_PULSE"; do
     gcloud run jobs add-iam-policy-binding "$JOB" \
       --project="$PROJECT_ID" --region="$REGION" \
       --member="serviceAccount:$SA_EMAIL" \
@@ -200,12 +251,57 @@ if [[ "$MODE" == "job" ]]; then
       --oauth-service-account-email="$SA_EMAIL"
   fi
 
+  # ── Schedule 3: classify-nodes every 30 min ───────────────────────────────
+  # Bounded to ≤80 nodes per tick (see classify_nodes(limit=80) in dispatcher).
+  SCHED_CLASSIFY="latzu-classify-nodes"
+  CLASSIFY_URL="${JOB_URL_TEMPLATE}/${JOB_CLASSIFY}:run"
+  if gcloud scheduler jobs describe "$SCHED_CLASSIFY" --project="$PROJECT_ID" --location="$REGION" >/dev/null 2>&1; then
+    echo "→ Updating scheduler $SCHED_CLASSIFY"
+    gcloud scheduler jobs update http "$SCHED_CLASSIFY" \
+      --project="$PROJECT_ID" --location="$REGION" \
+      --schedule="*/30 * * * *" --time-zone="UTC" \
+      --uri="$CLASSIFY_URL" --http-method=POST \
+      --oauth-service-account-email="$SA_EMAIL"
+  else
+    echo "→ Creating scheduler $SCHED_CLASSIFY"
+    gcloud scheduler jobs create http "$SCHED_CLASSIFY" \
+      --project="$PROJECT_ID" --location="$REGION" \
+      --description="Latzu — auto-classify KnowledgeNodes (chips on /brain)" \
+      --schedule="*/30 * * * *" --time-zone="UTC" \
+      --uri="$CLASSIFY_URL" --http-method=POST \
+      --oauth-service-account-email="$SA_EMAIL"
+  fi
+
+  # ── Schedule 4: mentor-pulse every 6h ─────────────────────────────────────
+  # Generates a contextual nudge per goal that's gone stale ≥48h with no
+  # pending response from the user. One signal per stale goal per pulse.
+  SCHED_PULSE="latzu-mentor-pulse"
+  PULSE_URL="${JOB_URL_TEMPLATE}/${JOB_PULSE}:run"
+  if gcloud scheduler jobs describe "$SCHED_PULSE" --project="$PROJECT_ID" --location="$REGION" >/dev/null 2>&1; then
+    echo "→ Updating scheduler $SCHED_PULSE"
+    gcloud scheduler jobs update http "$SCHED_PULSE" \
+      --project="$PROJECT_ID" --location="$REGION" \
+      --schedule="0 */6 * * *" --time-zone="UTC" \
+      --uri="$PULSE_URL" --http-method=POST \
+      --oauth-service-account-email="$SA_EMAIL"
+  else
+    echo "→ Creating scheduler $SCHED_PULSE"
+    gcloud scheduler jobs create http "$SCHED_PULSE" \
+      --project="$PROJECT_ID" --location="$REGION" \
+      --description="Latzu — proactive mentor nudges per stale goal" \
+      --schedule="0 */6 * * *" --time-zone="UTC" \
+      --uri="$PULSE_URL" --http-method=POST \
+      --oauth-service-account-email="$SA_EMAIL"
+  fi
+
   echo
   echo "✓ Cloud Run Jobs + Scheduler ready."
   echo "  • API container can scale to zero — the cron jobs run independently."
   echo
   echo "  Force a one-off tick:"
-  echo "    gcloud run jobs execute $JOB_TICK --project=$PROJECT_ID --region=$REGION --wait"
+  echo "    gcloud run jobs execute $JOB_TICK     --project=$PROJECT_ID --region=$REGION --wait"
+  echo "    gcloud run jobs execute $JOB_CLASSIFY --project=$PROJECT_ID --region=$REGION --wait"
+  echo "    gcloud run jobs execute $JOB_PULSE    --project=$PROJECT_ID --region=$REGION --wait"
   exit 0
 fi
 

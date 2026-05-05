@@ -805,14 +805,17 @@ _TOOL_SCHEMAS: list[dict] = [
                     "type": "array",
                     "items": {"type": "string"},
                     "description": (
-                        "Delivery channels (you choose based on importance and time). Options: "
-                        "'push' = Socket.IO real-time only when the user has the app open. "
-                        "'whatsapp' = pushed to the user's phone (use for time-sensitive things they'd miss). "
-                        "'email' = sent to their inbox (use for non-urgent reminders + summaries). "
-                        "Combine if needed. Default: ['push'] if you don't specify. "
-                        "Examples: a study session 30min from now → ['push']; "
-                        "a study session at 7am tomorrow → ['push', 'whatsapp']; "
-                        "a weekly check-in → ['push', 'email']."
+                        "ACTIVE notification channels — pushed to the user outside the app. "
+                        "Every event is ALWAYS visible in the in-app bell when the user opens Latzu, "
+                        "regardless of channels (that surface is automatic). Use channels to also "
+                        "reach the user when they DON'T have the app open. Options: "
+                        "'whatsapp' = pushed to the user's phone (best for time-sensitive things "
+                        "they'd miss otherwise). 'email' = sent to their inbox (best for non-urgent "
+                        "reminders + summaries). "
+                        "Default: [] = in-app only, no active push. "
+                        "Examples: a study session in 20 min while they're using the app → []; "
+                        "a study session at 7am tomorrow → ['whatsapp']; "
+                        "a weekly check-in → ['email']."
                     ),
                 },
             },
@@ -845,6 +848,85 @@ _TOOL_SCHEMAS: list[dict] = [
                 "event_id": {"type": "string", "description": "ID returned from schedule_event."},
             },
             "required": ["event_id"],
+        },
+    },
+
+    # ── Mentor tools (used by chat scope=mentor + reflection cycles) ─────────
+    {
+        "name": "regenerate_next_tasks",
+        "description": (
+            "Generate the next N adaptive tasks for an active plan. The mentor "
+            "should call this when the user reports completing tasks and the "
+            "plan is running low (≤2 pending), or when the user asks 'qué hago "
+            "ahora'. Reads recent completions + outcomes and adapts difficulty."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "plan_id": {"type": "string", "description": "Plan id (uuid) to extend."},
+                "n": {"type": "integer", "description": "How many tasks to generate. Default 3, max 5."},
+            },
+            "required": ["plan_id"],
+        },
+    },
+    {
+        "name": "detect_or_create_goal",
+        "description": (
+            "Register a new goal the user just stated. The clarification cycle "
+            "(6 questions) is handled automatically by the reflection loop — "
+            "your only job here is to capture the raw intent so it enters the "
+            "system. Don't call if the goal already exists."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "raw_statement": {
+                    "type": "string",
+                    "description": "User's exact phrasing of the goal (e.g. 'quiero aprender guitarra').",
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Short normalized title (e.g. 'Aprender guitarra'). Optional — derived from raw_statement if omitted.",
+                },
+            },
+            "required": ["raw_statement"],
+        },
+    },
+    {
+        "name": "update_goal_field",
+        "description": (
+            "Update a single field on a GoalNode the mentor already knows about. "
+            "Used to record progress markers, blockers, or status changes the "
+            "user reports in chat. Allowed fields: main_blocker, current_level, "
+            "deadline, time_per_week, status, why."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "goal_id": {"type": "string", "description": "Goal id (uuid)."},
+                "field": {
+                    "type": "string",
+                    "description": "One of: main_blocker, current_level, deadline, time_per_week, status, why.",
+                },
+                "value": {"type": "string", "description": "New value (free text)."},
+            },
+            "required": ["goal_id", "field", "value"],
+        },
+    },
+    {
+        "name": "mark_goal_blocker",
+        "description": (
+            "Convenience: record what's blocking the user on a specific goal. "
+            "Equivalent to update_goal_field(field='main_blocker'). Use when "
+            "the user reports they're stuck on something."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "goal_id": {"type": "string", "description": "Goal id (uuid)."},
+                "blocker_text": {"type": "string", "description": "What's blocking the user, in their own words."},
+            },
+            "required": ["goal_id", "blocker_text"],
         },
     },
 ]
@@ -1070,6 +1152,14 @@ class ToolExecutor:
                     return await self._list_upcoming_events(args)
                 case "cancel_event":
                     return await self._cancel_event(args)
+                case "regenerate_next_tasks":
+                    return await self._regenerate_next_tasks(args)
+                case "detect_or_create_goal":
+                    return await self._detect_or_create_goal(args)
+                case "update_goal_field":
+                    return await self._update_goal_field(args)
+                case "mark_goal_blocker":
+                    return await self._mark_goal_blocker(args)
                 case _:
                     return {"error": f"Unknown tool: {tool_name}"}
         except Exception as exc:
@@ -2555,4 +2645,79 @@ class ToolExecutor:
             return {"error": "event_id is required"}
         ok = await scheduler.cancel_event(event_id, self.user_id)
         return {"cancelled": ok}
+
+    # ── Mentor tools ──────────────────────────────────────────────────────────
+
+    async def _regenerate_next_tasks(self, args: dict) -> dict:
+        from apps.ai.services.goal_engine import generate_next_tasks
+        if not self.user_id:
+            return {"error": "User not authenticated"}
+        plan_id = args.get("plan_id", "")
+        if not plan_id:
+            return {"error": "plan_id is required"}
+        n = max(1, min(int(args.get("n") or 3), 5))
+        created = await generate_next_tasks(plan_id=plan_id, user_id=self.user_id, n=n)
+        return {
+            "plan_id": plan_id,
+            "created": created,
+            "message": (
+                f"Generé {created} tareas nuevas en el plan."
+                if created > 0
+                else "No se pudieron generar tareas nuevas (ver logs)."
+            ),
+        }
+
+    async def _detect_or_create_goal(self, args: dict) -> dict:
+        from apps.ai.services.goal_engine import create_goal, get_user_goals
+        if not self.user_id:
+            return {"error": "User not authenticated"}
+        raw = (args.get("raw_statement") or "").strip()
+        if not raw:
+            return {"error": "raw_statement is required"}
+        title = (args.get("title") or "").strip() or raw[:60]
+
+        # De-dup against existing goals (case-insensitive title match)
+        existing = await get_user_goals(self.user_id)
+        for g in existing:
+            if g["title"].lower() == title.lower():
+                return {
+                    "goal_id": g["id"],
+                    "created": False,
+                    "message": "Esta meta ya existía — no la duplico.",
+                }
+
+        goal = await create_goal(self.user_id, title=title, raw_statement=raw)
+        return {
+            "goal_id": goal.get("id"),
+            "title": title,
+            "created": True,
+            "message": (
+                "Meta registrada. La voy a clarificar en las próximas reflexiones "
+                "preguntándote lo necesario antes de armar un plan."
+            ),
+        }
+
+    async def _update_goal_field(self, args: dict) -> dict:
+        from apps.ai.services.goal_engine import update_goal_field, get_goal
+        if not self.user_id:
+            return {"error": "User not authenticated"}
+        goal_id = args.get("goal_id", "")
+        field = (args.get("field") or "").strip()
+        value = args.get("value", "")
+        allowed = {"main_blocker", "current_level", "deadline", "time_per_week", "status", "why"}
+        if field not in allowed:
+            return {"error": f"field must be one of {sorted(allowed)}"}
+        # Confirm the goal belongs to this user before mutating
+        goal = await get_goal(goal_id, self.user_id)
+        if not goal:
+            return {"error": "Goal not found"}
+        await update_goal_field(goal_id, field, str(value))
+        return {"goal_id": goal_id, "field": field, "value": value, "updated": True}
+
+    async def _mark_goal_blocker(self, args: dict) -> dict:
+        return await self._update_goal_field({
+            "goal_id": args.get("goal_id"),
+            "field": "main_blocker",
+            "value": args.get("blocker_text", ""),
+        })
 

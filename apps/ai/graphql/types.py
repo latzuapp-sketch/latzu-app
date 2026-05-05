@@ -24,6 +24,13 @@ class ChatSessionGQL:
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
     message_count: int = 0
+    is_mentor_pulse: bool = False
+    """True for the dedicated *Mensajes de tu mentor* session — there's exactly
+    one per user. The frontend pins it at the top of the chat list."""
+    pinned: bool = False
+    unread_count: int = 0
+    """Increments every time the agent posts a proactive message; reset to 0
+    when the user opens the session via ``markChatSessionRead``."""
 
 
 @strawberry.type
@@ -134,6 +141,11 @@ class KnowledgeNodeGQL:
     content: str
     source_ref: Optional[str] = None
     properties: Optional[str] = None  # JSON string
+    # Auto-classifier output (populated by node_classifier cron)
+    auto_category: Optional[str] = None
+    auto_domain: Optional[str] = None
+    auto_difficulty: Optional[str] = None
+    auto_tags: Optional[str] = None  # JSON string array
 
 
 @strawberry.type
@@ -155,6 +167,10 @@ class KnowledgeNodeDetail:
     content: str
     source_ref: Optional[str] = None
     relationships: list[KnowledgeRelationshipGQL]
+    auto_category: Optional[str] = None
+    auto_domain: Optional[str] = None
+    auto_difficulty: Optional[str] = None
+    auto_tags: Optional[str] = None
 
 
 @strawberry.type
@@ -169,6 +185,24 @@ class KnowledgeStatsGQL:
     total_relationships: int
     node_types: list[str]
     source_refs: list[str]
+
+
+@strawberry.type
+class KnowledgeFacetGQL:
+    """One value of an auto-classifier facet (used to build chip rows)."""
+    value: str
+    count: int
+
+
+@strawberry.type
+class KnowledgeFiltersGQL:
+    """Aggregated filter values across the user's KnowledgeNodes."""
+    categories: list[KnowledgeFacetGQL]
+    domains: list[KnowledgeFacetGQL]
+    difficulties: list[KnowledgeFacetGQL]
+    top_tags: list[KnowledgeFacetGQL]
+    classified: int
+    unclassified: int
 
 
 # ─── Personalisation types ────────────────────────────────────────────────────
@@ -308,6 +342,24 @@ class StudyContentGQL:
     content: strawberry.scalars.JSON  # structured content dict
     based_on_outcome: Optional[str] = None
     generated_at: str
+    # Per-block lesson progress (Phase 5a — interactive lessons). Null until
+    # the user advances at least one block. Shape mirrors `LessonProgress`
+    # in latzu-platform/src/types/lesson.ts.
+    progress: Optional[strawberry.scalars.JSON] = None
+
+
+# ─── Button action result ────────────────────────────────────────────────────
+
+@strawberry.type
+class ButtonActionResult:
+    """Result of executing a typed button action on an AgentAction.
+
+    `navigate_to` is an optional frontend route the UI should push after a
+    successful execution (deep-link to a task, open chat with context, etc).
+    """
+    success: bool
+    message: str = ""
+    navigate_to: Optional[str] = None
 
 
 # ─── Organizer agent: unified action type ────────────────────────────────────
@@ -343,6 +395,12 @@ class AgentActionGQL:
     status: str           # pending | applied | dismissed | failed | responded
     deliver_at: str       # ISO timestamp — agent-decided
 
+    target_route: Optional[str] = None
+    """Frontend route the user lands on when tapping the notification body.
+    e.g. ``/brain/tasks/abc``, ``/brain/calendar``, ``/brain/chat?session=xyz``.
+    Independent of typed-action buttons; null means "no canonical destination,
+    surface the message inline only"."""
+
     related_node_ids: str = "[]"     # JSON array
     user_response: Optional[str] = None
     responded_at: Optional[str] = None
@@ -350,6 +408,51 @@ class AgentActionGQL:
 
     created_at: str
     updated_at: str
+
+
+@strawberry.type
+class OrganizedPlanTaskGQL:
+    """A single task in a plan, ranked by the agent (Phase 5)."""
+    task_id: str
+    task_title: str
+    task_type: str
+    status: str
+    estimated_hours: float
+    phase: str
+    reason: str
+    """One-sentence justification from the LLM for this task's position
+    (empty when the deterministic fallback ran)."""
+    agent_order: float
+    """Higher = higher priority. Persistent across reads."""
+
+
+@strawberry.type
+class NextTaskRecommendationGQL:
+    """The single next task the priority agent recommends right now.
+
+    Drives the *Tu siguiente paso* hero card on the Hoy page. ``None`` means
+    the user has no actionable pending tasks across active goals."""
+    task_id: str
+    task_title: str
+    task_type: str
+    estimated_minutes: int
+
+    plan_id: str
+    plan_title: str
+    goal_id: str
+    goal_title: str
+
+    reason: str
+    """LLM-generated single-sentence justification, e.g. *"Tu último quiz de
+    límites fue 40% — toca repasar antes de avanzar"*."""
+
+    scheduled_event_id: Optional[str] = None
+    scheduled_at: Optional[str] = None
+    duration_minutes: int = 0
+
+    fallback_used: bool = False
+    """True when the LLM was unavailable and we returned the deterministic
+    fallback (first pending task of the goal with the soonest deadline)."""
 
 
 @strawberry.type
@@ -387,6 +490,7 @@ class UserModelGQL:
     blockers: str                 # JSON array of strings
     behavior_patterns: str        # JSON array of strings
     knowledge_frontier: str       # JSON array of strings
+    brain_tree_layout: str        # JSON: [{name, icon, description, items: [{kind, label, ...}]}]
     graph_health: str             # fragmented | growing | healthy | stale | unknown
     model_version: int
     last_deep_reflection: Optional[str] = None
@@ -534,3 +638,16 @@ class ScheduledEventGQL:
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
     delivered_at: Optional[str] = None
+
+
+@strawberry.type
+class LearningScheduleResultGQL:
+    """Summary of `generate_learning_schedule` — what got placed on the calendar."""
+    goal_id: str
+    plan_id: str
+    blocks_created: int
+    check_ins_created: int
+    cancelled_previous: int
+    first_block_at: Optional[str] = None
+    last_block_at: Optional[str] = None
+    events: list[ScheduledEventGQL] = strawberry.field(default_factory=list)

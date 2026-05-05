@@ -148,6 +148,13 @@ async def ensure_constraints() -> None:
         # Knowledge nodes — composite user+visibility (most common access pattern)
         "CREATE INDEX knowledge_node_user_visibility IF NOT EXISTS "
         "FOR (n:KnowledgeNode) ON (n.user_id, n.visibility)",
+        # Knowledge nodes — auto-classifier filters (chips on /brain)
+        "CREATE INDEX knowledge_node_auto_category IF NOT EXISTS "
+        "FOR (n:KnowledgeNode) ON (n.auto_category)",
+        "CREATE INDEX knowledge_node_auto_domain IF NOT EXISTS "
+        "FOR (n:KnowledgeNode) ON (n.auto_domain)",
+        "CREATE INDEX knowledge_node_auto_version IF NOT EXISTS "
+        "FOR (n:KnowledgeNode) ON (n.auto_tags_version)",
         # UserContext — unified mental model (replaces UserMemory + UserModel)
         "CREATE CONSTRAINT user_context_user IF NOT EXISTS "
         "FOR (m:UserContext) REQUIRE m.user_id IS UNIQUE",

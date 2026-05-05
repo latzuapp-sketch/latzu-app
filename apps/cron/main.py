@@ -19,7 +19,12 @@ import sys
 from core.db import connect, disconnect
 from core.logging import setup_logging
 
-from apps.cron.dispatcher import nightly_reflection, tick
+from apps.cron.dispatcher import (
+    classify_nodes,
+    mentor_pulse,
+    nightly_reflection,
+    tick,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +32,8 @@ logger = logging.getLogger(__name__)
 COMMANDS = {
     "tick": tick,
     "nightly-reflection": nightly_reflection,
+    "classify-nodes": classify_nodes,
+    "mentor-pulse": mentor_pulse,
 }
 
 

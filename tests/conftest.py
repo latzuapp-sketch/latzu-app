@@ -7,6 +7,39 @@ import pytest
 from core.config import Settings
 
 
+# Strip the developer's `.env`-driven env vars so default-value assertions
+# are stable regardless of local credentials. Applied to every test.
+_ENV_VARS_TO_STRIP = (
+    "NEO4J_URI",
+    "NEO4J_USERNAME",
+    "NEO4J_PASSWORD",
+    "GEMINI_API_KEY",
+    "VERTEX_AI_PROJECT",
+    "VERTEX_AI_LOCATION",
+    "AI_PROVIDER",
+    "AI_MODEL_NAME",
+    "AGENT_MODEL_NAME",
+    "CONTENT_MODEL_NAME",
+    "EMBEDDING_MODEL",
+    "EMBEDDING_DIMENSION",
+    "JWT_SECRET",
+    "API_PORT",
+    "AI_PORT",
+    "CORS_ORIGINS",
+    "STRIPE_API_KEY",
+    "CRON_SECRET",
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolated_env(monkeypatch, tmp_path):
+    """Run every test with a clean env: no `.env` file lookup, no leaked vars."""
+    for name in _ENV_VARS_TO_STRIP:
+        monkeypatch.delenv(name, raising=False)
+    # Point Settings at a non-existent .env so it never loads the dev one.
+    monkeypatch.chdir(tmp_path)
+
+
 @pytest.fixture
 def fake_settings() -> Settings:
     """Return a Settings instance with safe dummy values (no real credentials)."""

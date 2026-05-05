@@ -10,6 +10,173 @@ SRS_MODULE = "apps.ai.services.srs"
 
 # ─── SM-2 Algorithm ───────────────────────────────────────────────────────────
 
+class TestCreateDeck:
+    async def test_returns_dict_with_expected_fields(self):
+        from apps.ai.services.srs import create_deck
+
+        with patch(f"{SRS_MODULE}.run_write", new_callable=AsyncMock):
+            d = await create_deck("u1", "Cálculo I", description="cap 1-4", color="emerald")
+
+        assert d["user_id"] == "u1"
+        assert d["name"] == "Cálculo I"
+        assert d["description"] == "cap 1-4"
+        assert d["color"] == "emerald"
+        assert d["card_count"] == 0
+        assert d["due_count"] == 0
+        assert d["new_count"] == 0
+        assert d["id"]  # uuid set
+
+    async def test_persists_with_provided_user_id(self):
+        from apps.ai.services.srs import create_deck
+
+        with patch(f"{SRS_MODULE}.run_write", new_callable=AsyncMock) as w:
+            await create_deck("u-alice", "x")
+
+        params = w.call_args.args[1]
+        assert params["user_id"] == "u-alice"
+
+    async def test_uses_default_color_when_omitted(self):
+        from apps.ai.services.srs import create_deck
+
+        with patch(f"{SRS_MODULE}.run_write", new_callable=AsyncMock):
+            d = await create_deck("u1", "deck")
+
+        assert d["color"] == "teal"
+
+
+class TestGetDecks:
+    async def test_passes_user_id_filter(self):
+        from apps.ai.services.srs import get_decks
+
+        with patch(f"{SRS_MODULE}.run_query", new_callable=AsyncMock) as q:
+            q.return_value = []
+            await get_decks("u-bob")
+
+        params = q.call_args.args[1]
+        assert params["user_id"] == "u-bob"
+
+    async def test_returns_rows_unchanged(self):
+        from apps.ai.services.srs import get_decks
+
+        rows = [
+            {"id": "d1", "name": "A", "card_count": 3, "due_count": 1, "new_count": 0},
+            {"id": "d2", "name": "B", "card_count": 0, "due_count": 0, "new_count": 0},
+        ]
+        with patch(f"{SRS_MODULE}.run_query", new_callable=AsyncMock) as q:
+            q.return_value = rows
+            result = await get_decks("u1")
+
+        assert result == rows
+
+
+class TestDeleteDeck:
+    async def test_returns_true(self):
+        from apps.ai.services.srs import delete_deck
+
+        with patch(f"{SRS_MODULE}.run_write", new_callable=AsyncMock):
+            ok = await delete_deck("d1", "u1")
+
+        assert ok is True
+
+    async def test_filters_by_user_in_cypher(self):
+        from apps.ai.services.srs import delete_deck
+
+        with patch(f"{SRS_MODULE}.run_write", new_callable=AsyncMock) as w:
+            await delete_deck("d1", "u-alice")
+
+        cypher = w.call_args.args[0]
+        params = w.call_args.args[1]
+        # Owner check: deck has matching user_id
+        assert "user_id: $user_id" in cypher
+        assert params["user_id"] == "u-alice"
+        # Cascade-deletes flashcards
+        assert "DETACH DELETE f, d" in cypher
+
+
+class TestDeleteFlashcard:
+    async def test_returns_true(self):
+        from apps.ai.services.srs import delete_flashcard
+
+        with patch(f"{SRS_MODULE}.run_write", new_callable=AsyncMock):
+            ok = await delete_flashcard("c1")
+        assert ok is True
+
+    async def test_decrements_deck_card_count(self):
+        from apps.ai.services.srs import delete_flashcard
+
+        with patch(f"{SRS_MODULE}.run_write", new_callable=AsyncMock) as w:
+            await delete_flashcard("c1")
+
+        cypher = w.call_args.args[0]
+        # Deck card_count decrement clamped to 0
+        assert "d.card_count" in cypher
+        assert "DETACH DELETE f" in cypher
+
+
+class TestGetDueCards:
+    async def test_unscoped_returns_all_user_due_cards(self):
+        from apps.ai.services.srs import get_due_cards
+
+        rows = [
+            {"f": {"id": "c1", "deck_id": "d1", "front": "Q1", "back": "A1",
+                    "ease_factor": 2.5, "reps": 0, "interval": 0,
+                    "due_date": "2026-01-01", "created_at": "x"}},
+        ]
+        with patch(f"{SRS_MODULE}.run_query", new_callable=AsyncMock) as q:
+            q.return_value = rows
+            result = await get_due_cards("u1")
+
+        assert len(result) == 1
+        assert result[0]["id"] == "c1"
+        # No deck_id passed — should NOT filter by deck
+        cypher = q.call_args.args[0]
+        assert "deck_id: $deck_id" not in cypher
+
+    async def test_scoped_to_deck_when_provided(self):
+        from apps.ai.services.srs import get_due_cards
+
+        with patch(f"{SRS_MODULE}.run_query", new_callable=AsyncMock) as q:
+            q.return_value = []
+            await get_due_cards("u1", deck_id="d-target")
+
+        cypher = q.call_args.args[0]
+        params = q.call_args.args[1]
+        # The deck-scoped query matches `id: $deck_id, user_id: $user_id` on Deck
+        assert "$deck_id" in cypher
+        assert "id: $deck_id" in cypher
+        assert params["deck_id"] == "d-target"
+
+    async def test_respects_limit(self):
+        from apps.ai.services.srs import get_due_cards
+
+        with patch(f"{SRS_MODULE}.run_query", new_callable=AsyncMock) as q:
+            q.return_value = []
+            await get_due_cards("u1", limit=5)
+
+        params = q.call_args.args[1]
+        assert params["limit"] == 5
+
+
+class TestGetDueCount:
+    async def test_returns_zero_when_empty(self):
+        from apps.ai.services.srs import get_due_count
+
+        with patch(f"{SRS_MODULE}.run_query", new_callable=AsyncMock) as q:
+            q.return_value = []
+            count = await get_due_count("u1")
+
+        assert count == 0
+
+    async def test_returns_first_row_count(self):
+        from apps.ai.services.srs import get_due_count
+
+        with patch(f"{SRS_MODULE}.run_query", new_callable=AsyncMock) as q:
+            q.return_value = [{"total": 7}]
+            count = await get_due_count("u1")
+
+        assert count == 7
+
+
 class TestSm2:
     def test_new_card_good_gives_interval_1(self):
         from apps.ai.services.srs import sm2

@@ -201,11 +201,10 @@ async def lifespan(app: FastAPI):
     await ensure_constraints()
     await ensure_vector_index()
     await seed_entity_types()
-    from apps.ai.services.notification_poller import start_notification_poller
-    await start_notification_poller(sio)
+    # Notification delivery is handled exclusively by the standalone cron worker
+    # (apps.cron.dispatcher) so the API container can scale to zero. See
+    # scripts/setup_cloud_scheduler.sh for the Cloud Run Job setup.
     yield
-    from apps.ai.services.notification_poller import stop_notification_poller
-    await stop_notification_poller()
     await db_disconnect()
 
 

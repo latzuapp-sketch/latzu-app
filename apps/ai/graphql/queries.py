@@ -16,6 +16,10 @@ from apps.ai.graphql.types import (
     FlashcardGQL,
     GoalNodeGQL,
     InteractionStatsGQL,
+    NextTaskRecommendationGQL,
+    OrganizedPlanTaskGQL,
+    KnowledgeFacetGQL,
+    KnowledgeFiltersGQL,
     KnowledgeNodeDetail,
     KnowledgeNodeGQL,
     KnowledgeNodeList,
@@ -203,6 +207,9 @@ class Query:
                 created_at=r.get("created_at"),
                 updated_at=r.get("updated_at"),
                 message_count=r.get("message_count", 0),
+                is_mentor_pulse=bool(r.get("is_mentor_pulse", False)),
+                pinned=bool(r.get("pinned", False)),
+                unread_count=int(r.get("unread_count", 0) or 0),
             )
             for r in rows
         ]
@@ -239,6 +246,9 @@ class Query:
         node_type: Optional[str] = None,
         source_ref: Optional[str] = None,
         user_id: Optional[str] = None,
+        auto_category: Optional[str] = None,
+        auto_domain: Optional[str] = None,
+        auto_tag: Optional[str] = None,
         skip: int = 0,
         limit: int = 50,
     ) -> KnowledgeNodeList:
@@ -257,6 +267,11 @@ class Query:
                    toLower(n.content) CONTAINS toLower($search))
               AND ($node_type IS NULL OR n.type = $node_type)
               AND ($source_ref IS NULL OR n.source_ref = $source_ref)
+              AND ($auto_category IS NULL OR n.auto_category = $auto_category)
+              AND ($auto_domain IS NULL OR n.auto_domain = $auto_domain)
+              AND ($auto_tag IS NULL OR
+                   (n.auto_tags IS NOT NULL AND
+                    toLower(n.auto_tags) CONTAINS toLower($auto_tag)))
               {visibility_filter}
         """
         params = {
@@ -264,6 +279,9 @@ class Query:
             "node_type": node_type,
             "source_ref": source_ref,
             "user_id": user_id,
+            "auto_category": auto_category,
+            "auto_domain": auto_domain,
+            "auto_tag": auto_tag,
             "skip": skip,
             "limit": limit,
         }
@@ -298,9 +316,95 @@ class Query:
                 content=node.get("content", ""),
                 source_ref=node.get("source_ref"),
                 properties=props_json,
+                auto_category=node.get("auto_category"),
+                auto_domain=node.get("auto_domain"),
+                auto_difficulty=node.get("auto_difficulty"),
+                auto_tags=node.get("auto_tags"),
             ))
 
         return KnowledgeNodeList(items=items, total=total)
+
+    @strawberry.field(
+        description=(
+            "Aggregated auto-classifier filters for the user's KnowledgeNodes. "
+            "Use to render YouTube-style chip rows on /brain. node_type filters "
+            "the universe (e.g. only 'concept' nodes)."
+        )
+    )
+    async def knowledge_filters(
+        self,
+        user_id: Optional[str] = None,
+        node_type: Optional[str] = None,
+    ) -> KnowledgeFiltersGQL:
+        if user_id:
+            visibility_filter = (
+                "AND (n.user_id = $user_id OR n.user_id IS NULL OR n.visibility = 'public')"
+            )
+        else:
+            visibility_filter = "AND (n.user_id IS NULL OR n.visibility = 'public')"
+
+        base_where = f"""
+            WHERE ($node_type IS NULL OR n.type = $node_type)
+              AND coalesce(n.type, '') <> 'book'
+              {visibility_filter}
+        """
+        params = {"user_id": user_id, "node_type": node_type}
+
+        # Single round-trip — gather everything we need
+        cypher = f"""
+            MATCH (n:KnowledgeNode)
+            {base_where}
+            RETURN
+              n.auto_category   AS category,
+              n.auto_domain     AS domain,
+              n.auto_difficulty AS difficulty,
+              n.auto_tags       AS tags
+        """
+        rows = await run_query(cypher, params)
+
+        cat_counts: dict[str, int] = {}
+        dom_counts: dict[str, int] = {}
+        dif_counts: dict[str, int] = {}
+        tag_counts: dict[str, int] = {}
+        classified = 0
+        unclassified = 0
+
+        for row in rows:
+            cat = row.get("category")
+            dom = row.get("domain")
+            dif = row.get("difficulty")
+            tags_raw = row.get("tags")
+            if cat:
+                cat_counts[cat] = cat_counts.get(cat, 0) + 1
+                classified += 1
+            else:
+                unclassified += 1
+            if dom:
+                dom_counts[dom] = dom_counts.get(dom, 0) + 1
+            if dif:
+                dif_counts[dif] = dif_counts.get(dif, 0) + 1
+            if tags_raw:
+                try:
+                    parsed = json.loads(tags_raw) if isinstance(tags_raw, str) else tags_raw
+                except (json.JSONDecodeError, TypeError):
+                    parsed = []
+                if isinstance(parsed, list):
+                    for t in parsed:
+                        if isinstance(t, str) and t:
+                            tag_counts[t] = tag_counts.get(t, 0) + 1
+
+        def _to_facets(counts: dict[str, int], top: int) -> list[KnowledgeFacetGQL]:
+            ordered = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+            return [KnowledgeFacetGQL(value=k, count=c) for k, c in ordered[:top]]
+
+        return KnowledgeFiltersGQL(
+            categories=_to_facets(cat_counts, 30),
+            domains=_to_facets(dom_counts, 20),
+            difficulties=_to_facets(dif_counts, 5),
+            top_tags=_to_facets(tag_counts, 40),
+            classified=classified,
+            unclassified=unclassified,
+        )
 
     @strawberry.field(description="Get a single KnowledgeNode with all its relationships")
     async def knowledge_node(
@@ -371,6 +475,10 @@ class Query:
             content=node.get("content", ""),
             source_ref=node.get("source_ref"),
             relationships=relationships,
+            auto_category=node.get("auto_category"),
+            auto_domain=node.get("auto_domain"),
+            auto_difficulty=node.get("auto_difficulty"),
+            auto_tags=node.get("auto_tags"),
         )
 
     @strawberry.field(
@@ -668,6 +776,7 @@ class Query:
             content=result["content"],
             based_on_outcome=result.get("based_on_outcome"),
             generated_at=result["generated_at"],
+            progress=result.get("progress"),
         )
 
     # ─── Organizer agent ──────────────────────────────────────────────────────
@@ -696,12 +805,76 @@ class Query:
                 risk=r.get("risk", "low"),
                 status=r.get("status", "pending"),
                 deliver_at=r.get("deliver_at", ""),
+                target_route=r.get("target_route"),
                 related_node_ids=r.get("related_node_ids") or "[]",
                 user_response=r.get("user_response"),
                 responded_at=r.get("responded_at"),
                 was_effective=r.get("was_effective"),
                 created_at=r.get("created_at", ""),
                 updated_at=r.get("updated_at", ""),
+            )
+            for r in rows
+        ]
+
+    @strawberry.field(
+        description=(
+            "The single next task the priority agent recommends. Selects via "
+            "LLM over the user's current state (active goals, pending tasks, "
+            "recent outcomes, calendar) and books a calendar block at the "
+            "next free energy-peak slot. Returns None when there are no "
+            "actionable tasks. Idempotent — reuses any existing block in the "
+            "next 24h."
+        )
+    )
+    async def next_task_recommendation(
+        self,
+        user_id: str,
+        schedule: bool = True,
+    ) -> Optional[NextTaskRecommendationGQL]:
+        from apps.ai.services.next_task_agent import pick_next_task
+        result = await pick_next_task(user_id, schedule=schedule)
+        if not result:
+            return None
+        return NextTaskRecommendationGQL(
+            task_id=result["task_id"],
+            task_title=result["task_title"],
+            task_type=result["task_type"],
+            estimated_minutes=int(result.get("estimated_minutes") or 0),
+            plan_id=result["plan_id"],
+            plan_title=result["plan_title"],
+            goal_id=result["goal_id"] or "",
+            goal_title=result["goal_title"],
+            reason=result["reason"],
+            scheduled_event_id=result.get("scheduled_event_id"),
+            scheduled_at=result.get("scheduled_at"),
+            duration_minutes=int(result.get("duration_minutes") or 0),
+            fallback_used=bool(result.get("fallback_used", False)),
+        )
+
+    @strawberry.field(
+        description=(
+            "Tasks of a plan ranked by the agent (Phase 5 plan organizer). "
+            "Reads persisted ``agent_order`` floats; falls back to "
+            "phase/task indices when the plan has never been organized."
+        )
+    )
+    async def agent_ordered_plan(
+        self,
+        user_id: str,
+        plan_id: str,
+    ) -> list[OrganizedPlanTaskGQL]:
+        from apps.ai.services.plan_organizer import read_agent_ordered_tasks
+        rows = await read_agent_ordered_tasks(user_id, plan_id)
+        return [
+            OrganizedPlanTaskGQL(
+                task_id=r["task_id"],
+                task_title=r["task_title"],
+                task_type=r["task_type"],
+                status=r["status"],
+                estimated_hours=r["estimated_hours"],
+                phase=r["phase"],
+                reason=r["reason"],
+                agent_order=r["agent_order"],
             )
             for r in rows
         ]
@@ -770,6 +943,7 @@ class Query:
             blockers=json.dumps(m.get("blockers", []), ensure_ascii=False),
             behavior_patterns=json.dumps(m.get("behavior_patterns", []), ensure_ascii=False),
             knowledge_frontier=json.dumps(m.get("knowledge_frontier", []), ensure_ascii=False),
+            brain_tree_layout=json.dumps(m.get("brain_tree_layout", []), ensure_ascii=False),
             graph_health=m.get("graph_health", "unknown"),
             model_version=int(m.get("model_version") or 0),
             last_deep_reflection=m.get("last_deep_reflection"),

@@ -497,6 +497,7 @@ async def get_or_create_user_model(user_id: str) -> dict[str, Any]:
             "blockers": _parse_json_list(m.get("blockers")),
             "behavior_patterns": _parse_json_list(m.get("behavior_patterns")),
             "knowledge_frontier": _parse_json_list(m.get("knowledge_frontier")),
+            "brain_tree_layout": _parse_json_list(m.get("brain_tree_layout")),
             "graph_health": m.get("graph_health", "unknown"),
             "model_version": int(m.get("model_version") or 0),
             "last_deep_reflection": m.get("last_deep_reflection"),
@@ -508,6 +509,7 @@ async def get_or_create_user_model(user_id: str) -> dict[str, Any]:
         "life_areas": [], "current_focus": "", "long_term_goals": [],
         "momentum_topics": [], "stale_areas": [], "blockers": [],
         "behavior_patterns": [], "knowledge_frontier": [],
+        "brain_tree_layout": [],
         "graph_health": "unknown", "model_version": 0,
         "last_deep_reflection": None, "updated_at": now,
     }
@@ -519,6 +521,7 @@ async def get_or_create_user_model(user_id: str) -> dict[str, Any]:
           m.long_term_goals = '[]', m.momentum_topics = '[]',
           m.stale_areas = '[]', m.blockers = '[]',
           m.behavior_patterns = '[]', m.knowledge_frontier = '[]',
+          m.brain_tree_layout = '[]',
           m.graph_health = 'unknown', m.model_version = 0,
           m.updated_at = $now
         """,
@@ -536,17 +539,18 @@ async def _persist_user_model(user_id: str, model: dict[str, Any]) -> None:
     await run_write(
         """
         MERGE (m:UserContext {user_id: $uid})
-        SET m.life_areas        = $life_areas,
-            m.current_focus     = $current_focus,
-            m.long_term_goals   = $long_term_goals,
-            m.momentum_topics   = $momentum_topics,
-            m.stale_areas       = $stale_areas,
-            m.blockers          = $blockers,
-            m.behavior_patterns = $behavior_patterns,
-            m.knowledge_frontier= $knowledge_frontier,
-            m.graph_health      = $graph_health,
-            m.model_version     = $version,
-            m.updated_at        = $now
+        SET m.life_areas         = $life_areas,
+            m.current_focus      = $current_focus,
+            m.long_term_goals    = $long_term_goals,
+            m.momentum_topics    = $momentum_topics,
+            m.stale_areas        = $stale_areas,
+            m.blockers           = $blockers,
+            m.behavior_patterns  = $behavior_patterns,
+            m.knowledge_frontier = $knowledge_frontier,
+            m.brain_tree_layout  = $brain_tree_layout,
+            m.graph_health       = $graph_health,
+            m.model_version      = $version,
+            m.updated_at         = $now
         """,
         {
             "uid": user_id,
@@ -558,6 +562,7 @@ async def _persist_user_model(user_id: str, model: dict[str, Any]) -> None:
             "blockers": json.dumps(model.get("blockers", []), ensure_ascii=False),
             "behavior_patterns": json.dumps(model.get("behavior_patterns", []), ensure_ascii=False),
             "knowledge_frontier": json.dumps(model.get("knowledge_frontier", []), ensure_ascii=False),
+            "brain_tree_layout": json.dumps(model.get("brain_tree_layout", []), ensure_ascii=False),
             "graph_health": model.get("graph_health", "unknown"),
             "version": version,
             "now": now,
@@ -708,6 +713,12 @@ def _compute_deliver_at(timing: str) -> str:
 async def create_agent_actions(user_id: str, actions: list[dict[str, Any]]) -> list[str]:
     """Persist AgentAction nodes from the agent's output. Replaces the prior
     create_agent_intents + queue_focus_signals split."""
+    from apps.ai.services.agent_actions import (
+        WAITING_FOR_CONTENT_DELIVER_AT,
+        _content_ready_for,
+        compute_target_route,
+    )
+
     now = datetime.now(UTC).isoformat()
     action_ids: list[str] = []
 
@@ -722,6 +733,17 @@ async def create_agent_actions(user_id: str, actions: list[dict[str, Any]]) -> l
         if action.get("message"):
             payload = {**payload, "message": action["message"], "context": action.get("context", "")}
 
+        # Resolve the destination the user lands on when tapping the body of
+        # this notification (independent of any per-button typed action).
+        target_route = action.get("target_route") or compute_target_route(action["type"], payload)
+
+        # Content gate: if this notification depends on prefetched content
+        # (e.g. "Tu próxima lección está lista") and that content isn't ready
+        # yet, park the action at the WAITING sentinel. The prefetcher bumps
+        # it back to the real deliver_at as soon as the content lands.
+        if not await _content_ready_for(payload):
+            deliver_at = WAITING_FOR_CONTENT_DELIVER_AT
+
         await run_write(
             """
             CREATE (a:AgentAction {
@@ -734,6 +756,7 @@ async def create_agent_actions(user_id: str, actions: list[dict[str, Any]]) -> l
               risk: $risk,
               status: 'pending',
               deliver_at: $deliver_at,
+              target_route: $target_route,
               related_node_ids: $related_node_ids,
               created_at: $now, updated_at: $now
             })
@@ -749,6 +772,7 @@ async def create_agent_actions(user_id: str, actions: list[dict[str, Any]]) -> l
                 "response_options": json.dumps(action.get("response_options") or []),
                 "risk": action.get("risk", "low"),
                 "deliver_at": deliver_at,
+                "target_route": target_route,
                 "related_node_ids": json.dumps(action.get("related_node_ids") or []),
                 "now": now,
             },
@@ -796,6 +820,7 @@ async def get_agent_actions(
                a.response_options AS response_options,
                a.risk AS risk, a.status AS status,
                a.deliver_at AS deliver_at,
+               a.target_route AS target_route,
                a.related_node_ids AS related_node_ids,
                a.user_response AS user_response,
                a.responded_at AS responded_at,

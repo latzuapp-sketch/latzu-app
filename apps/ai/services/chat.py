@@ -90,6 +90,11 @@ IMPORTANTE — FECHAS: Usa siempre la fecha actual del contexto del sistema para
 _SCOPE_GUIDANCE: dict[str, str] = {
     "chat": "",  # Default — no extra guidance, base prompt handles general chat.
 
+    # Mentor scope is filled in lazily because the static guidance lives in
+    # apps.ai.services.mentor. Importing it at module load creates a cycle
+    # via memory.py, so we resolve on first read inside _scope_addition.
+    "mentor": "__lazy__",
+
     "study": """── CONTEXTO ACTUAL: PÁGINA DE ESTUDIO ──
 El usuario está en /planning. Está pensando activamente en estudiar / planear.
 Cuando mencione cualquier tema o intención de aprender:
@@ -109,7 +114,11 @@ propón cambios concretos con get_workspace_pages + create_workspace_page.""",
 
 def _scope_addition(scope: str) -> str:
     """Return scope-specific guidance to append to the base system prompt."""
-    return _SCOPE_GUIDANCE.get(scope, "")
+    raw = _SCOPE_GUIDANCE.get(scope, "")
+    if raw == "__lazy__" and scope == "mentor":
+        from apps.ai.services.mentor import MENTOR_PERSONA, MENTOR_SCOPE_GUIDANCE
+        return MENTOR_PERSONA + "\n\n" + MENTOR_SCOPE_GUIDANCE
+    return raw
 
 
 # ─── Session management ───────────────────────────────────────────────────────
@@ -153,8 +162,12 @@ async def list_sessions(user_id: str | None = None) -> list[dict[str, Any]]:
             "MATCH (s:ChatSession {user_id: $uid}) "
             "RETURN s.session_id AS session_id, s.title AS title, "
             "s.created_at AS created_at, s.updated_at AS updated_at, "
-            "coalesce(s.message_count, 0) AS message_count "
-            "ORDER BY s.updated_at DESC"
+            "coalesce(s.message_count, 0) AS message_count, "
+            "coalesce(s.is_mentor_pulse, false) AS is_mentor_pulse, "
+            "coalesce(s.pinned, false) AS pinned, "
+            "coalesce(s.unread_count, 0) AS unread_count "
+            # Pinned + mentor-pulse sessions float to the top, then by recency.
+            "ORDER BY pinned DESC, is_mentor_pulse DESC, s.updated_at DESC"
         )
         return await run_query(cypher, {"uid": user_id})
     # Legacy: return all sessions (anonymous / no user context)
@@ -163,7 +176,10 @@ async def list_sessions(user_id: str | None = None) -> list[dict[str, Any]]:
         "WHERE s.user_id IS NULL OR s.user_id = '' "
         "RETURN s.session_id AS session_id, s.title AS title, "
         "s.created_at AS created_at, s.updated_at AS updated_at, "
-        "coalesce(s.message_count, 0) AS message_count "
+        "coalesce(s.message_count, 0) AS message_count, "
+        "coalesce(s.is_mentor_pulse, false) AS is_mentor_pulse, "
+        "coalesce(s.pinned, false) AS pinned, "
+        "coalesce(s.unread_count, 0) AS unread_count "
         "ORDER BY s.updated_at DESC"
     )
     return await run_query(cypher, {})
@@ -213,12 +229,19 @@ def _build_system_instruction(
     user_profile: dict[str, Any] | None,
     user_context: str,
     scope: str = "chat",
+    mentor_context: str = "",
 ) -> str:
     """Compose a personalised system prompt from user profile + memory + scope.
 
-    `scope` ∈ {"chat", "study", "workspace"} adapts the agent's behaviour to
-    the page the user is currently on. The base prompt is the same — the
-    agent is one personality with awareness of where the user is right now.
+    `scope` ∈ {"chat", "study", "workspace", "mentor"} adapts the agent's
+    behaviour to the page the user is currently on. The base prompt is the
+    same — the agent is one personality with awareness of where the user is
+    right now.
+
+    `mentor_context` is the per-user dynamic snapshot (active goals, recent
+    signals, last completions, at-risk plans) built by
+    `apps.ai.services.mentor.build_mentor_context_string`. Only surfaced when
+    scope == "mentor".
     """
     today = datetime.now(UTC).strftime("%Y-%m-%d")
     date_block = f"TODAY'S DATE: {today}"
@@ -228,6 +251,8 @@ def _build_system_instruction(
         parts = [_BASE_SYSTEM_INSTRUCTION, date_block]
         if scope_block:
             parts.append(scope_block)
+        if mentor_context and scope == "mentor":
+            parts.append(mentor_context)
         if user_context:
             parts.append(user_context)
         return "\n\n".join(parts)
@@ -255,6 +280,8 @@ def _build_system_instruction(
         parts.append(f"RESPONSE STYLE: {depth_instruction}")
     if scope_block:
         parts.append(scope_block)
+    if mentor_context and scope == "mentor":
+        parts.append(mentor_context)
     if user_context:
         parts.append(user_context)
 
@@ -369,8 +396,13 @@ async def _generate_quick_replies(
     reply: str,
     actions: list[AgentAction],
     user_profile: dict | None = None,
+    user_id: str | None = None,
 ) -> list[str]:
-    """Generate 3 short follow-up suggestions tailored to the conversation."""
+    """Generate 3 short follow-up suggestions grounded in the user's real context.
+
+    Pulls UserContext (current_focus, active goals, blockers, knowledge gaps)
+    so suggestions reference the user's actual situation, not generic chips.
+    """
     import json as _json
     import re as _re
     from apps.ai.services.llm import generate as _generate
@@ -391,21 +423,51 @@ async def _generate_quick_replies(
             if pt or exp:
                 profile_ctx = f"Student profile: {pt} ({exp} level)."
 
+        # Real-time user context: current focus, active goals, blockers
+        focus_ctx = ""
+        if user_id:
+            try:
+                from apps.ai.services.memory import get_user_context
+                ctx = await get_user_context(user_id)
+                bits: list[str] = []
+                if ctx.get("current_focus"):
+                    bits.append(f"Focus right now: {ctx['current_focus']}")
+                if ctx.get("long_term_goals"):
+                    goals = ctx["long_term_goals"][:3]
+                    if goals:
+                        bits.append(f"Active goals: {'; '.join(goals)}")
+                if ctx.get("blockers"):
+                    blocks = ctx["blockers"][:2]
+                    if blocks:
+                        bits.append(f"Known blockers: {'; '.join(blocks)}")
+                if ctx.get("knowledge_gaps"):
+                    gaps = ctx["knowledge_gaps"][:2]
+                    if gaps:
+                        bits.append(f"Knowledge gaps: {'; '.join(gaps)}")
+                if bits:
+                    focus_ctx = "User context:\n  " + "\n  ".join(bits)
+            except Exception as exc:
+                logger.debug("Quick-replies context fetch skipped: %s", exc)
+
         prompt = (
-            f"You are generating 3 short quick-reply chips for a student chat app.\n"
+            f"You are generating 3 short quick-reply chips for a personal-mentor chat app.\n"
             f"{profile_ctx}\n"
+            f"{focus_ctx}\n"
             f"{tool_ctx}\n"
             f"User said: {user_message[:300]}\n"
             f"Assistant replied: {reply[:400]}\n\n"
-            f"Generate exactly 3 short follow-up options in {lang}. Rules:\n"
-            f"- Each option must be < 55 characters\n"
-            f"- Make them actionable and directly related to what was just discussed\n"
-            f"- If a plan/tasks were created: offer to adjust, view, or expand them\n"
-            f"- If a question was answered: offer to go deeper, get examples, or practice\n"
-            f"- If greeting/general: offer common starting actions\n"
-            f"- Do NOT repeat the assistant reply verbatim\n"
+            f"Generate exactly 3 short follow-up options in {lang}. RULES:\n"
+            f"- Each option must be ≤ 55 characters, second-person 'tú/vos' tone.\n"
+            f"- BIAS HEAVILY toward the user's real context (focus / active goals / blockers).\n"
+            f"  When relevant, name the goal or topic literally (e.g. 'Repasar L'Hôpital' not 'practicar más').\n"
+            f"- If tools were called (plan, tasks, etc.) → offer to view, tweak, or extend them.\n"
+            f"- If the user is blocked on something → offer to break it down or pick a first step.\n"
+            f"- If general/chit-chat → propose moves on the user's #1 active goal, never generic.\n"
+            f"- Mix verbs: study, plan, ask, practice, review — avoid all 3 starting the same way.\n"
+            f"- Never repeat the assistant reply verbatim. Never offer 'thanks' / 'ok'.\n"
             f"Return ONLY a JSON array of exactly 3 strings. No other text.\n"
-            f"Example: [\"Ajustar días de estudio\", \"Ver el plan creado\", \"¿Cómo practico?\"]"
+            f"Example with context (focus=cálculo, blocker=L'Hôpital): "
+            f"[\"Practica 3 ejercicios de L'Hôpital\", \"Ver el plan de cálculo\", \"¿Por qué se me complica?\"]"
         )
 
         raw = await _generate(prompt, temperature=0.4, max_tokens=256)
@@ -469,6 +531,15 @@ async def send_message(
         except Exception as exc:
             logger.warning("Could not fetch user context: %s", exc)
 
+    # Mentor scope: pull the live snapshot (active goals, recent signals, etc).
+    mentor_context = ""
+    if user_id and scope == "mentor":
+        try:
+            from apps.ai.services.mentor import build_mentor_context_string
+            mentor_context = await build_mentor_context_string(user_id)
+        except Exception as exc:
+            logger.warning("Could not build mentor context: %s", exc)
+
     async def _noop_rag() -> tuple[str, list[dict]]:
         return "", []
 
@@ -509,7 +580,9 @@ async def send_message(
         full_message += attachment_context
 
     # Build personalised system instruction (scope-aware)
-    system_instruction = _build_system_instruction(user_profile, user_context, scope=scope)
+    system_instruction = _build_system_instruction(
+        user_profile, user_context, scope=scope, mentor_context=mentor_context
+    )
 
     # Run the agentic loop — Gemini can call tools, we execute them, loop until text reply
     from core.config import get_settings as _get_settings
@@ -528,12 +601,12 @@ async def send_message(
 
     # Persist, auto-title, and generate quick replies concurrently
     quick_replies, _, _ = await asyncio.gather(
-        _generate_quick_replies(user_message, reply, actions, user_profile),
+        _generate_quick_replies(user_message, reply, actions, user_profile, user_id),
         _save_message(session_id, MessageRole.ASSISTANT, reply),
         _maybe_auto_title(session_id, user_message, history_msgs),
     )
 
-    # Background: update user memory asynchronously (don't block the response)
+    # Background: update user memory + distill session knowledge (non-blocking)
     if user_id and user_profile:
         session_msgs = [
             {"role": m.role, "content": m.content} for m in history_msgs
@@ -544,6 +617,8 @@ async def send_message(
         asyncio.create_task(
             _safe_update_memory(user_id, session_msgs, user_profile)
         )
+    if user_id:
+        asyncio.create_task(_safe_distill(session_id, user_id))
 
     return SendMessageResponse(
         session_id=session_id,
@@ -581,6 +656,14 @@ async def stream_message(
         except Exception as exc:
             logger.warning("Could not fetch user context: %s", exc)
 
+    mentor_context = ""
+    if user_id and scope == "mentor":
+        try:
+            from apps.ai.services.mentor import build_mentor_context_string
+            mentor_context = await build_mentor_context_string(user_id)
+        except Exception as exc:
+            logger.warning("Could not build mentor context: %s", exc)
+
     async def _noop_rag() -> tuple[str, list[dict]]:
         return "", []
 
@@ -617,7 +700,9 @@ async def stream_message(
     if attachment_context:
         full_message += attachment_context
 
-    system_instruction = _build_system_instruction(user_profile, user_context, scope=scope)
+    system_instruction = _build_system_instruction(
+        user_profile, user_context, scope=scope, mentor_context=mentor_context
+    )
 
     # Queue used to pass tool events from the agent task to this generator
     event_queue: asyncio.Queue[ChatEvent | None] = asyncio.Queue()
@@ -668,7 +753,7 @@ async def stream_message(
     reply, actions = await agent_task
 
     quick_replies, _, _ = await asyncio.gather(
-        _generate_quick_replies(user_message, reply, actions, user_profile),
+        _generate_quick_replies(user_message, reply, actions, user_profile, user_id),
         _save_message(session_id, MessageRole.ASSISTANT, reply),
         _maybe_auto_title(session_id, user_message, history_msgs),
     )
@@ -681,6 +766,8 @@ async def stream_message(
             {"role": "assistant", "content": reply},
         ]
         asyncio.create_task(_safe_update_memory(user_id, session_msgs, user_profile))
+    if user_id:
+        asyncio.create_task(_safe_distill(session_id, user_id))
 
     yield ChatEvent(event_type="reply", reply=reply, session_id=session_id, sources=sources, quick_replies=quick_replies)
     yield ChatEvent(event_type="done", session_id=session_id)
@@ -696,3 +783,12 @@ async def _safe_update_memory(
         await update_user_context_from_session(user_id, session_msgs, user_profile)
     except Exception as exc:
         logger.warning("Background memory update failed for user %s: %s", user_id, exc)
+
+
+async def _safe_distill(session_id: str, user_id: str) -> None:
+    """Best-effort distillation of the latest session slice into the user's graph."""
+    try:
+        from apps.ai.services.chat_distillation import maybe_distill_session
+        await maybe_distill_session(session_id, user_id)
+    except Exception as exc:
+        logger.warning("Background distillation failed for session %s: %s", session_id, exc)

@@ -54,10 +54,61 @@ _GAP_DESCRIPTIONS = {
 }
 
 
+# ── Coaching protocols ────────────────────────────────────────────────────────
+#
+# A protocol selects (a) the order in which gaps are asked and (b) the coaching
+# style baked into the question generator. SMART optimizes for concrete
+# measurable plans; GROW optimizes for clarity-of-direction first when the goal
+# is vague or career-shaped. Same underlying fields — no schema migration.
+
+_PROTOCOL_GAPS: dict[str, list[str]] = {
+    "smart": [
+        "success_criteria",
+        "deadline",
+        "time_per_week",
+        "current_level",
+        "main_blocker",
+        "why",
+    ],
+    "grow": [
+        "current_level",     # Reality — start from where the user actually is
+        "main_blocker",      # Reality
+        "why",               # Will — surface the underlying motive early
+        "success_criteria",  # Goal refinement
+        "time_per_week",     # Will — commitment
+        "deadline",          # Will — commitment
+    ],
+}
+
+_PROTOCOL_GUIDANCE: dict[str, str] = {
+    "smart": (
+        "Apply the SMART framing: drive toward Specific, Measurable, "
+        "Achievable, Relevant, Time-bound questions. Prefer questions that "
+        "extract concrete numbers, dates, and observable outcomes."
+    ),
+    "grow": (
+        "Apply the GROW coaching framing (Goal/Reality/Options/Will). "
+        "When asking about reality (current_level, main_blocker), be a coach "
+        "not a project manager — help the user notice their actual situation "
+        "before pushing for commitments. When asking about will (deadline, "
+        "time_per_week), make commitment feel chosen, not imposed."
+    ),
+}
+
+
+def _protocol_for(goal: dict[str, Any]) -> str:
+    proto = (goal.get("protocol") or "smart").lower()
+    return proto if proto in _PROTOCOL_GAPS else "smart"
+
+
+def _gap_field_order(goal: dict[str, Any]) -> list[str]:
+    return _PROTOCOL_GAPS[_protocol_for(goal)]
+
+
 def _compute_gaps(goal: dict[str, Any]) -> list[str]:
-    """Return the list of fields still empty on the goal, in preferred order."""
+    """Return the list of fields still empty on the goal, in protocol order."""
     gaps: list[str] = []
-    for field in _GAP_FIELDS:
+    for field in _gap_field_order(goal):
         value = goal.get(field)
         if field == "time_per_week":
             if not value or float(value or 0) <= 0:
@@ -65,6 +116,38 @@ def _compute_gaps(goal: dict[str, Any]) -> list[str]:
         elif not value or str(value).strip() == "":
             gaps.append(field)
     return gaps
+
+
+_PROTOCOL_CLASSIFIER_SYSTEM = """\
+You classify a user's goal statement into a coaching protocol.
+
+Return JSON: {"protocol": "smart"|"grow", "reason": "..."}
+
+Choose "smart" for goals that are:
+  • Concrete skills or knowledge ("aprender React", "aprobar el parcial")
+  • Already measurable ("correr 10km", "leer 12 libros este año")
+  • Time-bound by external constraint (exam, deadline, course end)
+
+Choose "grow" for goals that are:
+  • Vague direction-shaped ("mejorar mi carrera", "ser mejor líder")
+  • Identity / behaviour change ("ser más disciplinado", "dejar de procrastinar")
+  • Multi-option exploration ("cambiar de área", "decidir si emprender")
+"""
+
+
+async def _classify_protocol(title: str, raw_statement: str) -> str:
+    """Pick SMART vs GROW for a fresh goal. Defaults to smart on failure."""
+    try:
+        result = await generate_json(
+            prompt=f"Goal title: {title}\nUser statement: {raw_statement}",
+            system_instruction=_PROTOCOL_CLASSIFIER_SYSTEM,
+            temperature=0.0,
+        )
+    except Exception as exc:
+        logger.warning("Protocol classification failed: %s", exc)
+        return "smart"
+    proto = str((result or {}).get("protocol") or "smart").lower()
+    return proto if proto in _PROTOCOL_GAPS else "smart"
 
 
 # ── Question generation prompt ───────────────────────────────────────────────
@@ -170,6 +253,7 @@ async def create_goal(
     """Create a new vague GoalNode. Clarification cycle will begin next reflection."""
     now = datetime.now(UTC).isoformat()
     goal_id = str(uuid.uuid4())
+    protocol = await _classify_protocol(title, raw_statement or title)
     await run_write(
         """
         CREATE (g:GoalNode {
@@ -180,13 +264,15 @@ async def create_goal(
           time_per_week: 0.0, current_level: '', main_blocker: '',
           progress_score: 0.0, plan_id: '',
           pending_question_signal_id: '',
+          protocol: $protocol,
           source: $source,
           last_activity: $now,
           created_at: $now, updated_at: $now
         })
         """,
         {"id": goal_id, "uid": user_id, "title": title,
-         "raw": raw_statement or title, "source": source, "now": now},
+         "raw": raw_statement or title, "protocol": protocol,
+         "source": source, "now": now},
     )
     return await get_goal(goal_id, user_id) or {}
 
@@ -217,7 +303,7 @@ async def update_goal_field(goal_id: str, field: str, value: str) -> None:
     now = datetime.now(UTC).isoformat()
     allowed = {"why", "success_criteria", "deadline", "time_per_week",
                "current_level", "main_blocker", "status", "plan_id",
-               "progress_score", "pending_question_signal_id"}
+               "progress_score", "pending_question_signal_id", "protocol"}
     if field not in allowed:
         return
     await run_write(
@@ -242,6 +328,7 @@ def _row_to_goal(g: dict) -> dict[str, Any]:
         "progress_score": float(g.get("progress_score") or 0),
         "plan_id": g.get("plan_id", ""),
         "pending_question_signal_id": g.get("pending_question_signal_id", ""),
+        "protocol": g.get("protocol", "smart"),
         "source": g.get("source", "manual"),
         "last_activity": g.get("last_activity", ""),
         "created_at": g.get("created_at", ""),
@@ -291,8 +378,12 @@ async def _pick_next_question(goal: dict[str, Any], gaps: list[str]) -> dict[str
     known = {f: goal.get(f) or "—" for f in _GAP_FIELDS}
     gap_lines = "\n".join(f"  - {g}: {_GAP_DESCRIPTIONS[g]}" for g in gaps)
 
+    protocol = _protocol_for(goal)
+    protocol_guidance = _PROTOCOL_GUIDANCE.get(protocol, "")
+
     prompt = f"""Goal: "{goal['title']}"
 Original statement: {goal.get('raw_statement', '')}
+Coaching protocol: {protocol.upper()}
 
 Already known:
   why: {known['why']}
@@ -308,10 +399,14 @@ Missing fields (pick ONE):
 Pick the field that, knowing what you already know, would most unblock writing
 a real plan. Craft the question + 4-5 options now."""
 
+    system_instruction = _NEXT_QUESTION_SYSTEM
+    if protocol_guidance:
+        system_instruction = f"{_NEXT_QUESTION_SYSTEM}\n\nProtocol guidance:\n{protocol_guidance}"
+
     try:
         result = await generate_json(
             prompt,
-            system_instruction=_NEXT_QUESTION_SYSTEM,
+            system_instruction=system_instruction,
             temperature=0.3,
             model_name=get_agent_model(),
         )
@@ -439,15 +534,18 @@ async def respond_to_action(
     goal_id = payload.get("goal_id")
     field = payload.get("field")
 
-    if not goal_id or not field:
-        return {"error": "Missing goal context"}
-
     # Mark action as responded
     await run_write(
         "MATCH (a:AgentAction {id: $id}) "
         "SET a.status = 'responded', a.user_response = $resp, a.responded_at = $now, a.updated_at = $now",
         {"id": action_id, "resp": response_value, "now": now},
     )
+
+    # Non-clarification actions (e.g. legacy scheduled-event rows written before
+    # typed-action support) have no goal_id/field. Recording the response and
+    # marking the row responded is enough — there's nothing to update on a goal.
+    if not goal_id or not field:
+        return {"goal_id": "", "field_updated": "", "next_step": False, "plan_generated": False}
 
     # Write the answered field on the goal
     field_value = _parse_response_value(field, response_value)
@@ -588,8 +686,65 @@ Generate the plan now."""
                 "payload": {"action_kind": "view_plan", "plan_id": plan_id},
             }])
 
+            # Auto-schedule a kickoff study block + a 48h check-in so the loop
+            # is proactive from minute one. Best-effort: never fail plan creation.
+            try:
+                await _auto_schedule_kickoff(user_id, goal, plan_id)
+            except Exception as exc:
+                logger.warning("Kickoff scheduling failed for plan %s: %s", plan_id, exc)
+
     except Exception as exc:
         logger.error("Plan generation failed for goal %s: %s", goal_id, exc)
+
+
+async def _auto_schedule_kickoff(
+    user_id: str,
+    goal: dict[str, Any],
+    plan_id: str,
+) -> None:
+    """Drop two events on the calendar right after a plan is generated:
+      • a study_session for tomorrow at the user's preferred slot
+      • a check_in 48h later so the mentor verifies traction
+    """
+    from apps.ai.services.scheduler import schedule_event
+
+    rows = await run_query(
+        "MATCH (u:User {id: $uid}) "
+        "RETURN coalesce(u.energy_peak, 'evening') AS peak",
+        {"uid": user_id},
+    )
+    peak = (rows[0].get("peak") if rows else "evening") or "evening"
+    hour_by_peak = {"morning": 7, "midday": 12, "afternoon": 16, "evening": 19, "night": 21}
+    start_hour = hour_by_peak.get(peak, 19)
+
+    now = datetime.now(UTC)
+    tomorrow_block = (now + timedelta(days=1)).replace(
+        hour=start_hour, minute=0, second=0, microsecond=0
+    )
+    follow_up = (now + timedelta(days=2)).replace(
+        hour=start_hour, minute=0, second=0, microsecond=0
+    )
+
+    await schedule_event(
+        user_id=user_id,
+        kind="study_session",
+        title=f"Empieza: {goal['title']}",
+        when_iso=tomorrow_block.isoformat(),
+        description="Primer bloque de tu plan recién generado.",
+        duration_minutes=50,
+        related_target_id=plan_id,
+        created_by="goal_engine",
+    )
+    await schedule_event(
+        user_id=user_id,
+        kind="check_in",
+        title=f"¿Cómo vas con {goal['title']}?",
+        when_iso=follow_up.isoformat(),
+        description="Revisión rápida para ajustar el plan si hace falta.",
+        duration_minutes=10,
+        related_target_id=plan_id,
+        created_by="goal_engine",
+    )
 
 
 async def _persist_plan(
@@ -653,6 +808,420 @@ async def _persist_plan(
             )
 
     return plan_id
+
+
+# ── Adaptive next-3-tasks generator ──────────────────────────────────────────
+#
+# Phase 2 of the mentor: instead of materializing the whole plan up-front,
+# we generate a few tasks at a time and ADAPT the next batch based on how the
+# user did on the previous ones (study outcomes, completion timing, blockers
+# they reported). Triggered automatically from `interactions.record_interaction`
+# when a task.completed event leaves the plan with ≤2 pending tasks, or
+# manually via the `regenerateNextTasks` mutation / a notification button.
+
+_NEXT_TASKS_PROMPT = """Sos el mentor personal del usuario. Genera EXACTAMENTE
+{n} próximas tareas para que avance hacia su meta.
+
+Las tareas deben:
+  - construir sobre lo que ya hizo (mira lo completado abajo)
+  - adaptarse al nivel actual y a los outcomes recientes (si fueron flojos,
+    afloja y refuerza lo básico; si fueron buenos, elevá la dificultad)
+  - NO repetir tareas pendientes existentes
+  - ser concretas y ejecutables en una sesión (≤2h cada una)
+
+META:
+  título: {goal_title}
+  por qué: {goal_why}
+  nivel actual: {current_level}
+  bloqueador principal: {blocker}
+  fecha objetivo: {deadline}
+
+PLAN:
+  {plan_title}
+
+ÚLTIMAS COMPLETADAS:
+{recent_done}
+
+OUTCOMES RECIENTES (calidad de respuesta):
+{recent_outcomes}
+
+PENDIENTES ACTUALES (no dupliques):
+{pending_titles}
+
+Devolvé JSON: {{"tasks": [{{"title", "description", "estimated_hours",
+"priority": "low|medium|high", "task_type": "learn|practice|review|build"}}]}}.
+Tono: directo, específico, segunda persona. Nada de relleno.
+"""
+
+
+async def generate_next_tasks(
+    plan_id: str,
+    user_id: str,
+    n: int = 3,
+) -> int:
+    """Generate the next N tasks for a plan, adapted to recent outcomes.
+
+    Returns the number of tasks actually created (may be < n if the LLM
+    short-changes the request or the plan/goal lookups fail).
+    """
+    from apps.ai.services.llm import generate_json
+    from apps.ai.services.study_outcomes import get_outcomes_for_user
+
+    now = datetime.now(UTC).isoformat()
+
+    # Plan + goal lookup
+    plan_rows = await run_query(
+        """
+        MATCH (p:EntityInstance {id: $pid, entity_type: 'ActionPlan', user_id: $uid})
+        RETURN p.name AS name, p.properties AS props
+        """,
+        {"pid": plan_id, "uid": user_id},
+    )
+    if not plan_rows:
+        logger.warning("generate_next_tasks: plan %s not found for user %s", plan_id, user_id)
+        return 0
+    try:
+        plan_props = json.loads(plan_rows[0].get("props") or "{}")
+    except (json.JSONDecodeError, TypeError):
+        plan_props = {}
+    goal_id = plan_props.get("goal_id")
+    goal = await get_goal(goal_id, user_id) if goal_id else None
+
+    # Existing tasks for this plan — split done vs pending
+    task_rows = await run_query(
+        """
+        MATCH (t:EntityInstance {entity_type: 'PlanningTask', user_id: $uid})
+        WHERE t.properties CONTAINS $pid
+        RETURN t.id AS id, t.name AS name, t.properties AS props,
+               t.created_at AS created_at, t.updated_at AS updated_at
+        ORDER BY t.updated_at DESC
+        """,
+        {"uid": user_id, "pid": plan_id},
+    )
+    pending_titles: list[str] = []
+    recent_done: list[str] = []
+    pending_count = 0
+    max_phase_idx = -1
+    max_task_idx = -1
+    for row in task_rows:
+        try:
+            props = json.loads(row.get("props") or "{}")
+        except (json.JSONDecodeError, TypeError):
+            props = {}
+        if props.get("planId") != plan_id:
+            continue  # CONTAINS match was a substring false-positive
+        title = row.get("name") or ""
+        status = props.get("status") or "todo"
+        if status == "done":
+            if len(recent_done) < 5:
+                recent_done.append(f"- {title} ({props.get('task_type', '?')})")
+        else:
+            pending_count += 1
+            if len(pending_titles) < 20:
+                pending_titles.append(f"- {title}")
+        try:
+            max_phase_idx = max(max_phase_idx, int(props.get("phase_index") or 0))
+            max_task_idx = max(max_task_idx, int(props.get("task_index") or 0))
+        except (TypeError, ValueError):
+            pass
+
+    # Recent outcomes (best-effort — file may not always have data)
+    try:
+        outcomes = await get_outcomes_for_user(user_id, plan_id=plan_id, limit=5)
+    except Exception:
+        outcomes = []
+    outcomes_summary = "\n".join(
+        f"- {o.get('outcome_type', '?')}: {(o.get('data') or '')[:120]}"
+        for o in outcomes[:5]
+    ) or "(sin outcomes registrados)"
+
+    prompt = _NEXT_TASKS_PROMPT.format(
+        n=n,
+        goal_title=(goal or {}).get("title", plan_props.get("title", "(meta)")),
+        goal_why=(goal or {}).get("why", "(sin contexto)"),
+        current_level=(goal or {}).get("current_level", "(no especificado)"),
+        blocker=(goal or {}).get("main_blocker", "(ninguno declarado)"),
+        deadline=(goal or {}).get("deadline", "(sin deadline)"),
+        plan_title=plan_props.get("title", plan_rows[0].get("name", "(plan)")),
+        recent_done="\n".join(recent_done) or "(ninguna aún)",
+        recent_outcomes=outcomes_summary,
+        pending_titles="\n".join(pending_titles) or "(ninguna)",
+    )
+
+    try:
+        result = await generate_json(prompt, temperature=0.3)
+    except Exception as exc:
+        logger.warning("generate_next_tasks LLM failed for plan %s: %s", plan_id, exc)
+        return 0
+
+    new_tasks = result.get("tasks") if isinstance(result, dict) else None
+    if not isinstance(new_tasks, list) or not new_tasks:
+        return 0
+
+    created = 0
+    next_phase_idx = max(max_phase_idx, 0) + 1  # adaptive batches live in their own phase
+    for idx, task in enumerate(new_tasks[:n]):
+        if not isinstance(task, dict) or not task.get("title"):
+            continue
+        task_id = str(uuid.uuid4())
+        task_props = json.dumps({
+            "status": "todo",
+            "priority": (task.get("priority") or "medium").lower(),
+            "description": task.get("description", ""),
+            "planId": plan_id,
+            "phase": f"Adaptativo · ronda {next_phase_idx}",
+            "phase_index": next_phase_idx,
+            "task_index": idx,
+            "estimated_hours": task.get("estimated_hours", 1),
+            "task_type": task.get("task_type", "learn"),
+            "source": "mentor_adaptive",
+        })
+        await run_write(
+            """
+            CREATE (t:EntityInstance {
+              id: $id, entity_type: 'PlanningTask', user_id: $uid,
+              name: $name, properties: $props,
+              created_at: $now, updated_at: $now
+            })
+            """,
+            {"id": task_id, "uid": user_id,
+             "name": task["title"], "props": task_props, "now": now},
+        )
+        created += 1
+
+    logger.info(
+        "generate_next_tasks: plan=%s created=%d/%d (had %d pending)",
+        plan_id, created, n, pending_count,
+    )
+    return created
+
+
+async def maybe_generate_next_tasks(
+    plan_id: str,
+    user_id: str,
+    threshold: int = 2,
+    n: int = 3,
+) -> int:
+    """If the plan has ≤threshold pending tasks, generate n more. Idempotent-ish."""
+    rows = await run_query(
+        """
+        MATCH (t:EntityInstance {entity_type: 'PlanningTask', user_id: $uid})
+        WHERE t.properties CONTAINS $pid
+        RETURN t.properties AS props
+        """,
+        {"uid": user_id, "pid": plan_id},
+    )
+    pending = 0
+    for row in rows:
+        try:
+            props = json.loads(row.get("props") or "{}")
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if props.get("planId") != plan_id:
+            continue
+        if (props.get("status") or "todo") != "done":
+            pending += 1
+    if pending > threshold:
+        return 0
+    return await generate_next_tasks(plan_id=plan_id, user_id=user_id, n=n)
+
+
+# ── Mentor pulse — compose proactive nudge per stale goal ────────────────────
+
+_PULSE_PROMPT = """Sos el mentor del usuario. Hace tiempo (más de 48h) que no
+le mandás nada sobre esta meta. Componé UN solo nudge corto, accionable,
+con 2-3 botones tipados que se ejecuten al toque.
+
+META:
+  título: {title}
+  status: {status}
+  por qué: {why}
+  nivel: {current_level}
+  bloqueo: {blocker}
+  deadline: {deadline}
+  progreso: {progress_pct}%
+
+TAREAS PENDIENTES DEL PLAN:
+{pending_tasks}
+
+ÚLTIMAS COMPLETADAS:
+{recent_done}
+
+Devolvé JSON:
+{{
+  "title": "máx 60 chars, segunda persona, sin emojis",
+  "description": "1-2 frases concretas, sin preámbulo",
+  "type": "nudge | reminder | suggestion | warning",
+  "options": [
+    {{"label": "...", "value": "...", "action": "<kind>", "payload": {{...}}}}
+  ]
+}}
+
+ACCIONES VÁLIDAS y sus payloads:
+  - "open_task" {{"task_id": "<uuid>"}}        # mandar al usuario a esa tarea
+  - "complete_task" {{"task_id": "<uuid>"}}    # marcar hecha (úsalo si ves
+                                              # que ya la hizo en otro lado)
+  - "start_chat" {{"goal_id": "{goal_id}"}}    # abrir mentor chat con foco
+  - "unlock_next_phase" {{"plan_id": "<uuid>"}} # generar próximas 3 tareas
+  - "snooze" {{"hours": 24|48|72}}             # reagendar este nudge
+  - "pause_goal" {{"goal_id": "{goal_id}"}}    # marcar la meta en pausa
+  - "mark_blocker" {{"goal_id": "{goal_id}", "blocker_text": "..."}}
+                                              # registrar nuevo bloqueo
+
+Reglas:
+  - Si hay tareas pendientes → 1 botón "open_task" con la más prioritaria,
+    1 "snooze" y 1 "pause_goal".
+  - Si no hay tareas pendientes y plan_id existe → 1 "unlock_next_phase",
+    1 "start_chat", 1 "snooze".
+  - Si no hay plan_id (meta clarifying) → 1 "start_chat", 1 "snooze",
+    1 "pause_goal".
+  - El label es lo que el usuario ve en el botón — corto, imperativo
+    ("Empezar ahora", "Mañana mejor", "Pausar por ahora").
+"""
+
+
+async def compose_pulse_for_goal(
+    user_id: str,
+    goal: dict[str, Any],
+) -> bool:
+    """Generate and queue a single mentor-pulse AgentAction for one goal.
+
+    Returns True if a notification was queued, False if there was nothing
+    meaningful to say (LLM short-circuited or no actionable state).
+    """
+    from apps.ai.services.llm import generate_json
+
+    plan_id = goal.get("plan_id")
+
+    # Pull pending tasks + recent done for this plan, if any
+    pending_lines: list[str] = []
+    pending_pairs: list[tuple[str, str]] = []  # (id, title) — for picking one
+    recent_lines: list[str] = []
+    if plan_id:
+        rows = await run_query(
+            """
+            MATCH (t:EntityInstance {entity_type: 'PlanningTask', user_id: $uid})
+            WHERE t.properties CONTAINS $pid
+            RETURN t.id AS id, t.name AS name, t.properties AS props
+            ORDER BY t.updated_at DESC
+            """,
+            {"uid": user_id, "pid": plan_id},
+        )
+        for row in rows:
+            try:
+                p = json.loads(row.get("props") or "{}")
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if p.get("planId") != plan_id:
+                continue
+            title = row.get("name", "?")
+            status = p.get("status") or "todo"
+            tid = row.get("id", "")
+            if status == "done":
+                if len(recent_lines) < 3:
+                    recent_lines.append(f"- {title}")
+            else:
+                if len(pending_pairs) < 5:
+                    pending_pairs.append((tid, title))
+                    pri = p.get("priority", "?")
+                    pending_lines.append(f"- [{pri}] id={tid} :: {title}")
+
+    progress_pct = int((goal.get("progress_score") or 0) * 100)
+    prompt = _PULSE_PROMPT.format(
+        title=goal.get("title", "(sin título)"),
+        status=goal.get("status", "?"),
+        why=goal.get("why", "(sin contexto)"),
+        current_level=goal.get("current_level", "(no especificado)"),
+        blocker=goal.get("main_blocker", "(ninguno)"),
+        deadline=goal.get("deadline", "(sin deadline)"),
+        progress_pct=progress_pct,
+        goal_id=goal.get("id", ""),
+        pending_tasks="\n".join(pending_lines) or "(sin tareas)",
+        recent_done="\n".join(recent_lines) or "(ninguna)",
+    )
+
+    try:
+        result = await generate_json(prompt, temperature=0.3)
+    except Exception as exc:
+        logger.warning("compose_pulse_for_goal LLM failed: %s", exc)
+        return False
+
+    if not isinstance(result, dict) or not result.get("title"):
+        return False
+
+    options = result.get("options") or []
+    if not isinstance(options, list):
+        options = []
+
+    # Mirror the message into the user's dedicated mentor chat so they have
+    # a single thread of the mentor's voice. Done first so we have the
+    # session id to compute the AgentAction's target_route.
+    title_text = result.get("title", "")[:120]
+    description_text = result.get("description", "")[:500]
+    chat_text = title_text + ("\n\n" + description_text if description_text else "")
+    mentor_session_id = ""
+    try:
+        from apps.ai.services.mentor_outreach import post_mentor_message
+        posted = await post_mentor_message(user_id, chat_text)
+        mentor_session_id = posted.get("session_id", "")
+    except Exception as exc:  # pragma: no cover — never abort the pulse
+        logger.warning("post_mentor_message failed for user=%s: %s", user_id, exc)
+
+    # Persist as an AgentAction (using the existing helper schema)
+    action_id = str(uuid.uuid4())
+    now = datetime.now(UTC).isoformat()
+    payload_blob = json.dumps({
+        "goal_id": goal.get("id"),
+        "plan_id": plan_id,
+        "kind": "mentor_pulse",
+        "chat_session_id": mentor_session_id or None,
+    })
+    response_options_blob = json.dumps(options, ensure_ascii=False)
+    target_route = (
+        f"/brain/chat?session={mentor_session_id}"
+        if mentor_session_id
+        else "/brain/chat?scope=mentor"
+    )
+
+    await run_write(
+        """
+        CREATE (a:AgentAction {
+          id: $id,
+          user_id: $uid,
+          type: $type,
+          title: $title,
+          description: $description,
+          payload: $payload,
+          visibility: 'inline',
+          requires_response: $needs_resp,
+          response_options: $options,
+          risk: 'low',
+          status: 'pending',
+          deliver_at: $now,
+          target_route: $target_route,
+          related_node_ids: '[]',
+          created_at: $now,
+          updated_at: $now
+        })
+        """,
+        {
+            "id": action_id,
+            "uid": user_id,
+            "type": result.get("type", "nudge"),
+            "title": title_text,
+            "description": description_text,
+            "payload": payload_blob,
+            "needs_resp": bool(options),
+            "options": response_options_blob,
+            "target_route": target_route,
+            "now": now,
+        },
+    )
+    logger.info(
+        "mentor_pulse queued for user=%s goal=%s with %d options",
+        user_id, goal.get("id"), len(options),
+    )
+    return True
 
 
 # ── Goal detection from behavior ──────────────────────────────────────────────

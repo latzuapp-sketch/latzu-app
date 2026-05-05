@@ -41,12 +41,15 @@ EVENT_KINDS = {
     "check_in",
 }
 
-# Delivery channels the agent can request.
-#   push      — Socket.IO emit by the in-process notification poller (real-time, only when API is up)
-#   whatsapp  — Meta Cloud API (handled by the standalone cron worker)
-#   email     — SMTP (handled by the standalone cron worker)
-VALID_CHANNELS = {"push", "whatsapp", "email"}
-DEFAULT_CHANNELS = ["push"]
+# Delivery channels the agent can request — these are ACTIVE notification
+# channels (something pushed to the user outside the app). Every action is
+# always visible in the in-app bell when the user opens the app, regardless
+# of channels: that surface is automatic.
+#
+#   whatsapp  — Meta Cloud API   (handled by the standalone cron worker)
+#   email     — SMTP             (handled by the standalone cron worker)
+VALID_CHANNELS = {"whatsapp", "email"}
+DEFAULT_CHANNELS: list[str] = []  # by default: in-app only, no active push
 
 DEFAULT_DURATION_MIN = 25  # one Pomodoro
 MAX_DURATION_MIN = 240
@@ -99,6 +102,7 @@ def _row_to_event(row: dict[str, Any]) -> dict[str, Any]:
 
 
 def _normalize_channels(raw: list[str] | None) -> list[str]:
+    """Validate + dedupe channels. Silently drops unknown values (incl. 'push')."""
     if not raw:
         return list(DEFAULT_CHANNELS)
     out: list[str] = []
@@ -106,7 +110,7 @@ def _normalize_channels(raw: list[str] | None) -> list[str]:
         c = c.strip().lower()
         if c in VALID_CHANNELS and c not in out:
             out.append(c)
-    return out or list(DEFAULT_CHANNELS)
+    return out  # may legitimately be empty (in-app only)
 
 
 # ─── Public API ──────────────────────────────────────────────────────────────
@@ -123,11 +127,18 @@ async def schedule_event(
     related_target_id: str | None = None,
     created_by: str = "agent",
     channels: list[str] | None = None,
+    metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Persist a ScheduledEvent (as an AgentAction) and return it.
 
     Idempotent at the row level via uuid; callers that want dedupe should
     check existing events first via `list_upcoming`.
+
+    `metadata` is a free-form dict merged into the payload; reserved keys
+    used by the scheduler itself (kind, duration_minutes, related_target_id,
+    created_by, snoozed_count, channels, delivered_via, reminder_minutes_before)
+    are protected — caller-supplied values for those keys are ignored. Use
+    metadata to attach domain-specific context like `{"task_id": ..., "plan_id": ...}`.
     """
     if kind not in EVENT_KINDS:
         raise ValueError(f"Unknown event kind {kind!r}. Expected one of {sorted(EVENT_KINDS)}")
@@ -144,6 +155,14 @@ async def schedule_event(
 
     event_id = str(uuid.uuid4())
     chosen_channels = _normalize_channels(channels)
+    _RESERVED = {
+        "kind", "duration_minutes", "reminder_minutes_before",
+        "related_target_id", "created_by", "snoozed_count",
+        "channels", "delivered_via",
+    }
+    extra_metadata: dict[str, Any] = {}
+    if metadata:
+        extra_metadata = {k: v for k, v in metadata.items() if k not in _RESERVED}
     payload = {
         "kind": kind,
         "duration_minutes": duration_minutes,
@@ -153,9 +172,19 @@ async def schedule_event(
         "snoozed_count": 0,
         "channels": chosen_channels,
         "delivered_via": {},
+        **extra_metadata,
     }
 
     now_iso = _now_iso()
+
+    # Tapping the body of a scheduled-event notification lands the user on the
+    # task being studied (if known) so they go straight into the lesson; falls
+    # back to the calendar view.
+    target_route = (
+        f"/brain/tasks/{extra_metadata['task_id']}"
+        if extra_metadata.get("task_id")
+        else "/brain/calendar"
+    )
 
     await run_write(
         """
@@ -172,6 +201,7 @@ async def schedule_event(
           risk: 'low',
           status: 'pending',
           deliver_at: $deliver_at,
+          target_route: $target_route,
           related_node_ids: '[]',
           created_at: $now,
           updated_at: $now
@@ -185,12 +215,28 @@ async def schedule_event(
             "payload": json.dumps(payload, ensure_ascii=False),
             "response_options": json.dumps(
                 [
-                    {"value": "start", "label": "Empezar"},
-                    {"value": "snooze_15", "label": "+15 min"},
-                    {"value": "skip", "label": "Saltar"},
+                    {
+                        "value": "start",
+                        "label": "Empezar",
+                        "action": "open_task",
+                        "payload": {"task_id": extra_metadata.get("task_id")} if extra_metadata.get("task_id") else {},
+                    },
+                    {
+                        "value": "snooze_1h",
+                        "label": "+1 hora",
+                        "action": "snooze",
+                        "payload": {"hours": 1},
+                    },
+                    {
+                        "value": "skip",
+                        "label": "Saltar",
+                        "action": "dismiss",
+                        "payload": {},
+                    },
                 ]
             ),
             "deliver_at": when_dt.isoformat(),
+            "target_route": target_route,
             "now": now_iso,
         },
     )
@@ -314,6 +360,66 @@ async def snooze_event(event_id: str, user_id: str, minutes: int = 15) -> dict[s
             "id": event_id,
             "uid": user_id,
             "new_deliver": new_deliver.isoformat(),
+            "payload": json.dumps(payload, ensure_ascii=False),
+            "now": _now_iso(),
+        },
+    )
+
+    return await get_event(event_id, user_id)
+
+
+async def reschedule_event(
+    event_id: str,
+    user_id: str,
+    new_when_iso: str,
+    *,
+    new_duration_minutes: int | None = None,
+) -> dict[str, Any] | None:
+    """Move an event to a new absolute time (drag-drop on the calendar).
+
+    Unlike `snooze_event`, this does NOT increment the snooze counter — it's
+    a deliberate user reschedule, not a delay. The event is re-armed
+    (`status='pending'`, `delivered_at=null`) so the poller will fire it at
+    its new time.
+
+    Returns the updated event row, or None if no event matched.
+    """
+    new_dt = _parse_iso(new_when_iso)
+    now_dt = datetime.now(UTC)
+    if new_dt < now_dt - timedelta(minutes=1):
+        raise ValueError("Cannot reschedule an event into the past.")
+
+    event = await get_event(event_id, user_id)
+    if not event:
+        return None
+
+    payload_raw = await run_query(
+        "MATCH (a:AgentAction {id: $id}) RETURN a.payload AS payload",
+        {"id": event_id},
+    )
+    payload: dict[str, Any] = {}
+    if payload_raw:
+        try:
+            payload = json.loads(payload_raw[0]["payload"] or "{}")
+        except json.JSONDecodeError:
+            payload = {}
+
+    if new_duration_minutes is not None:
+        payload["duration_minutes"] = max(1, min(MAX_DURATION_MIN, int(new_duration_minutes)))
+
+    await run_write(
+        """
+        MATCH (a:AgentAction {id: $id, user_id: $uid, type: 'scheduled_event'})
+        SET a.deliver_at = $new_deliver,
+            a.status = 'pending',
+            a.payload = $payload,
+            a.delivered_at = null,
+            a.updated_at = $now
+        """,
+        {
+            "id": event_id,
+            "uid": user_id,
+            "new_deliver": new_dt.isoformat(),
             "payload": json.dumps(payload, ensure_ascii=False),
             "now": _now_iso(),
         },

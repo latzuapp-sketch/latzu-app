@@ -160,18 +160,36 @@ async def _safe_compute_health(plan_id: str) -> None:
 
 
 async def _trigger_plan_health_for_task(task_id: str) -> None:
-    """Read the task's planId then recompute that plan's health."""
+    """Read the task's planId, recompute plan health, and (Phase 2) maybe
+    generate the next 3 adaptive tasks if the plan is running low.
+    """
     try:
         rows = await run_query(
-            "MATCH (t:EntityInstance:PlanningTask {id: $id}) RETURN t.properties AS props",
+            "MATCH (t:EntityInstance:PlanningTask {id: $id}) "
+            "RETURN t.properties AS props, t.user_id AS uid",
             {"id": task_id},
         )
-        if rows:
-            raw = rows[0].get("props") or "{}"
-            props = json.loads(raw) if isinstance(raw, str) else raw
-            plan_id = props.get("planId")
-            if plan_id:
-                await _safe_compute_health(plan_id)
+        if not rows:
+            return
+        raw = rows[0].get("props") or "{}"
+        props = json.loads(raw) if isinstance(raw, str) else raw
+        plan_id = props.get("planId")
+        user_id = rows[0].get("uid")
+        if not plan_id:
+            return
+
+        await _safe_compute_health(plan_id)
+
+        # Phase 2: when the user clears tasks, the mentor proactively queues
+        # the next batch instead of leaving an empty plan. Only when the
+        # task that fired this was actually completed (not just edited).
+        if user_id and props.get("status") == "done":
+            try:
+                from apps.ai.services.goal_engine import maybe_generate_next_tasks
+                import asyncio
+                asyncio.create_task(maybe_generate_next_tasks(plan_id, user_id))
+            except Exception as exc:
+                logger.debug("maybe_generate_next_tasks dispatch failed: %s", exc)
     except Exception as exc:
         logger.debug("Plan health trigger failed for task %s: %s", task_id, exc)
 

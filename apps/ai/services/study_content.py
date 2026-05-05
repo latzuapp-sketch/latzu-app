@@ -49,6 +49,7 @@ async def save_content(
             c.content = $content,
             c.based_on_outcome = $outcome,
             c.generated_at = $now
+        REMOVE c.progress, c.progress_updated_at
         """,
         {
             "task_id": task_id,
@@ -68,7 +69,7 @@ async def get_content(task_id: str) -> dict | None:
         MATCH (c:StudyContent {task_id: $task_id})
         RETURN c.id AS id, c.content_type AS content_type,
                c.content AS content, c.based_on_outcome AS based_on_outcome,
-               c.generated_at AS generated_at
+               c.generated_at AS generated_at, c.progress AS progress
         """,
         {"task_id": task_id},
     )
@@ -80,13 +81,49 @@ async def get_content(task_id: str) -> dict | None:
         content = json.loads(raw) if isinstance(raw, str) else raw
     except json.JSONDecodeError:
         content = {}
+    progress_raw = r.get("progress")
+    progress: dict | None = None
+    if progress_raw:
+        try:
+            progress = json.loads(progress_raw) if isinstance(progress_raw, str) else progress_raw
+            if not isinstance(progress, dict):
+                progress = None
+        except json.JSONDecodeError:
+            progress = None
     return {
         "task_id": task_id,
         "content_type": r.get("content_type", ""),
         "content": content,
         "based_on_outcome": r.get("based_on_outcome") or None,
         "generated_at": r.get("generated_at", ""),
+        "progress": progress,
     }
+
+
+async def save_lesson_progress(task_id: str, progress: dict) -> bool:
+    """Persist per-block lesson progress (Phase 5a — Option A: JSON blob).
+
+    Returns ``True`` if a StudyContent row was updated, ``False`` if no row
+    exists yet (caller should generate content first).
+    """
+    rows = await run_query(
+        "MATCH (c:StudyContent {task_id: $task_id}) RETURN c.id AS id LIMIT 1",
+        {"task_id": task_id},
+    )
+    if not rows:
+        return False
+    await run_write(
+        """
+        MATCH (c:StudyContent {task_id: $task_id})
+        SET c.progress = $progress, c.progress_updated_at = $now
+        """,
+        {
+            "task_id": task_id,
+            "progress": json.dumps(progress),
+            "now": _now(),
+        },
+    )
+    return True
 
 
 # ─── Content generators ────────────────────────────────────────────────────────
@@ -133,6 +170,144 @@ Rules:
     if not isinstance(data, dict) or "questions" not in data:
         raise ValueError("Quiz generation returned invalid format")
     return data
+
+
+# Block types accepted by the frontend InteractiveLesson renderer
+# (see latzu-platform/src/types/lesson.ts).
+_LESSON_BLOCK_TYPES = {
+    "content", "callout", "image", "divider",
+    "quiz", "exercise", "reflection", "ai-interaction", "video", "code",
+}
+_LESSON_BLOCK_REQUIRED = {
+    "content": ["markdown"],
+    "callout": ["variant", "body"],
+    "image": ["src"],
+    "divider": [],
+    "quiz": ["question", "options", "correctIndex"],
+    "exercise": ["prompt"],
+    "reflection": ["prompt"],
+    "ai-interaction": ["context"],
+    "video": ["url"],
+    "code": ["language"],
+}
+_LESSON_MAX_BLOCKS = 25
+
+
+def _validate_lesson_blocks(raw_blocks: Any) -> list[dict]:
+    """Filter LLM-emitted blocks to a clean list of known, well-formed blocks."""
+    if not isinstance(raw_blocks, list):
+        return []
+    cleaned: list[dict] = []
+    for b in raw_blocks:
+        if not isinstance(b, dict):
+            continue
+        btype = b.get("type")
+        if btype not in _LESSON_BLOCK_TYPES:
+            continue
+        required = _LESSON_BLOCK_REQUIRED[btype]
+        if any(b.get(k) in (None, "") for k in required):
+            continue
+        # Quiz integrity: options must be a list, correctIndex in range
+        if btype == "quiz":
+            opts = b.get("options")
+            if not isinstance(opts, list) or len(opts) < 2:
+                continue
+            ci = b.get("correctIndex")
+            if not isinstance(ci, int) or ci < 0 or ci >= len(opts):
+                continue
+        cleaned.append(b)
+        if len(cleaned) >= _LESSON_MAX_BLOCKS:
+            break
+    return cleaned
+
+
+def _fallback_lesson_block(topic: str, markdown: str) -> dict:
+    """Single content block — used when LLM JSON parse fails."""
+    return {
+        "title": topic,
+        "blocks": [{"type": "content", "markdown": markdown or f"# {topic}\n\n(Contenido no disponible)"}],
+        "key_concepts": [],
+        "estimated_minutes": max(5, round(len(markdown.split()) / 200)) if markdown else 5,
+    }
+
+
+async def _generate_lesson_blocks(
+    topic: str,
+    plan_context: str,
+    adaptation_notes: str,
+) -> dict:
+    """Generate a structured-block lesson for the InteractiveLesson renderer.
+
+    Returns ``{title, blocks, key_concepts, estimated_minutes}`` where ``blocks``
+    is a list conforming to the ``LessonBlock`` discriminated union in
+    ``latzu-platform/src/types/lesson.ts``.
+    """
+    from apps.ai.services.gemini import generate_json
+    settings = get_settings()
+
+    prompt = f"""Diseña una lección INTERACTIVA en español sobre: "{topic}"
+
+Contexto del plan: {plan_context}
+{f"Notas de adaptación (rendimiento previo): {adaptation_notes}" if adaptation_notes else ""}
+
+Devuelve un objeto JSON con esta forma EXACTA:
+{{
+  "title": "Título de la lección",
+  "key_concepts": ["concepto 1", "concepto 2", ...],
+  "estimated_minutes": 12,
+  "blocks": [
+    // 8 a 14 bloques en orden de lectura
+  ]
+}}
+
+Tipos de bloque disponibles (usa varios, NO solo content):
+- content:        {{"type":"content","title":"opcional","markdown":"párrafos en markdown"}}
+- callout:        {{"type":"callout","variant":"info|warning|success|tip|danger","title":"opcional","body":"texto inline"}}
+- divider:        {{"type":"divider","label":"opcional"}}
+- quiz:           {{"type":"quiz","question":"...","options":["a","b","c","d"],"correctIndex":1,"explanation":"breve"}}
+- exercise:       {{"type":"exercise","prompt":"...","hints":["pista 1"],"sampleSolution":"opcional"}}
+- reflection:     {{"type":"reflection","prompt":"...","guidingQuestions":["..."]}}
+- ai-interaction: {{"type":"ai-interaction","context":"de qué hablar con el mentor","suggestedQuestions":["..."]}}
+- code:           {{"type":"code","language":"python","prompt":"...","starterCode":"...","solution":"opcional"}}
+
+REGLAS:
+1. Empieza con un content block que introduzca el tema (1-2 párrafos).
+2. Alterna content + callout/quiz/exercise/reflection. NO pongas 5 content blocks seguidos.
+3. Incluye al menos 1 quiz checkpoint y 1 reflection o exercise.
+4. Cierra con un content block de resumen.
+5. Cada quiz debe tener exactamente UN correctIndex válido (0-based).
+6. No incluyas image ni video — esos tipos requieren assets externos.
+7. Mantén cada markdown bajo 250 palabras.
+8. Si las notas de adaptación señalan dificultades, agrega más callouts tipo "tip" y un quiz extra de refuerzo.
+"""
+    try:
+        data = await generate_json(prompt, model_name=settings.content_model_name, temperature=0.5)
+    except Exception as exc:
+        logger.warning("Structured lesson generation failed for %r: %s — falling back to flat content block", topic, exc)
+        return _fallback_lesson_block(topic, "")
+
+    if not isinstance(data, dict):
+        return _fallback_lesson_block(topic, "")
+
+    blocks = _validate_lesson_blocks(data.get("blocks"))
+    if not blocks:
+        return _fallback_lesson_block(topic, "")
+
+    key_concepts = data.get("key_concepts") or []
+    if not isinstance(key_concepts, list):
+        key_concepts = []
+    key_concepts = [str(k) for k in key_concepts if k][:7]
+
+    est = data.get("estimated_minutes")
+    if not isinstance(est, int) or est <= 0:
+        est = max(5, len(blocks) * 2)
+
+    return {
+        "title": str(data.get("title") or topic),
+        "blocks": blocks,
+        "key_concepts": key_concepts,
+        "estimated_minutes": est,
+    }
 
 
 async def _generate_lesson(
@@ -306,6 +481,8 @@ async def generate_content_for_task(
                 return {"task_id": task_id, "content_type": ctype, "questions_generated": len(data.get("questions", [])), "generated": False, "cached": True}
             elif ctype == "flashcard":
                 return {"task_id": task_id, "content_type": ctype, "deck_id": data.get("deck_id"), "cards_generated": len(data.get("cards", [])), "generated": False, "cached": True}
+            elif ctype == "lesson":
+                return {"task_id": task_id, "content_type": ctype, "blocks_generated": len(data.get("blocks", [])), "generated": False, "cached": True}
             else:
                 return {"task_id": task_id, "content_type": ctype, "word_count": len(data.get("content", "").split()), "generated": False, "cached": True}
 
@@ -351,7 +528,9 @@ async def generate_content_for_task(
             content_data = await _generate_flashcards(title, user_id, plan_context, notes)
         elif content_type in ("practice",):
             content_data = await _generate_practice(title, plan_context, notes)
-        else:  # lesson, reading, video, task
+        elif content_type == "lesson":
+            content_data = await _generate_lesson_blocks(title, plan_context, notes)
+        else:  # reading, video, task
             content_data = await _generate_lesson(title, plan_context, notes)
 
         await save_content(task_id, content_type, content_data, based_on_outcome_id)
@@ -367,6 +546,13 @@ async def generate_content_for_task(
                 "content_type": "flashcard",
                 "deck_id": content_data.get("deck_id"),
                 "cards_generated": len(content_data.get("cards", [])),
+                "generated": True,
+            }
+        elif content_type == "lesson":
+            return {
+                "task_id": task_id,
+                "content_type": "lesson",
+                "blocks_generated": len(content_data.get("blocks", [])),
                 "generated": True,
             }
         else:

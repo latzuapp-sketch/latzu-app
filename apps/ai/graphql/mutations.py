@@ -8,13 +8,16 @@ from strawberry.types import Info
 
 from apps.ai.graphql.types import (
     ActionResult,
+    ButtonActionResult,
     DeckGQL,
     DeleteResult,
     ExtractionResult,
     FlashcardGQL,
     GoalNodeGQL,
     KnowledgeNodeGQL,
+    LearningScheduleResultGQL,
     OnboardingPreviewGQL,
+    OrganizedPlanTaskGQL,
     PersonalizationResult,
     QuickCaptureResultGQL,
     RecommendationGQL,
@@ -141,6 +144,16 @@ class RewriteContentResult:
 
 
 @strawberry.input
+class InteractionEventInput:
+    """One row of the client-side telemetry buffer."""
+    event_type: str
+    target_id: Optional[str] = None
+    target_type: Optional[str] = None
+    workspace_id: Optional[str] = None
+    duration_ms: Optional[int] = None
+
+
+@strawberry.input
 class PersonalizeUserInput:
     """Onboarding data used to create the initial workspace structure for a new user."""
     profile_type: str
@@ -166,6 +179,7 @@ class PersonalizeUserInput:
     main_motivator: Optional[str] = None
     ai_personality: Optional[list[str]] = None
     vision_90: Optional[str] = None   # JSON: {area: level}
+    preview_workspaces: Optional[str] = None   # JSON: [{title, icon, pages: [str]}]
 
 
 @strawberry.input
@@ -276,6 +290,22 @@ class Mutation:
     async def delete_chat_session(self, session_id: str) -> DeleteResult:
         await chat_service.delete_session(session_id)
         return DeleteResult(success=True, message=f"Session '{session_id}' deleted.")
+
+    @strawberry.mutation(
+        description=(
+            "Reset the unread_count on a chat session the authenticated user owns. "
+            "Used by the sidebar when the user opens the *Mensajes de tu mentor* "
+            "thread (or any other session with proactive messages)."
+        )
+    )
+    async def mark_chat_session_read(self, session_id: str, info: Info) -> DeleteResult:
+        user_id = require_user(info).user_id
+        from apps.ai.services.mentor_outreach import mark_chat_session_read
+        ok = await mark_chat_session_read(session_id, user_id)
+        return DeleteResult(
+            success=ok,
+            message="Sesión marcada como leída" if ok else "Sesión no encontrada",
+        )
 
     # ─── Knowledge extraction ──────────────────────────────────────────────────
 
@@ -546,16 +576,27 @@ class Mutation:
 
         user_id = require_user(info).user_id
         onboarding_data = {
-            "profileType":    input.profile_type,
-            "experience":     input.experience,
-            "learningStyle":  input.learning_style,
-            "interests":      input.interests or [],
-            "goals":          input.goals or [],
-            "university":     input.university,
-            "career":         input.career,
-            "semester":       input.semester,
-            "country":        input.country,
-            "studyFocus":     input.study_focus,
+            "profileType":       input.profile_type,
+            "experience":        input.experience,
+            "learningStyle":     input.learning_style,
+            "interests":         input.interests or [],
+            "goals":             input.goals or [],
+            "university":        input.university,
+            "career":            input.career,
+            "semester":          input.semester,
+            "country":           input.country,
+            "studyFocus":        input.study_focus,
+            "motivations":       input.motivations or [],
+            "activeAreas":       input.active_areas or [],
+            "planningStyle":     input.planning_style,
+            "energyPeak":        input.energy_peak,
+            "feedbackStyle":     input.feedback_style,
+            "workPace":          input.work_pace,
+            "mainBlocker":       input.main_blocker,
+            "mainMotivator":     input.main_motivator,
+            "aiPersonality":     input.ai_personality or [],
+            "vision90":          input.vision_90,
+            "previewWorkspaces": input.preview_workspaces,
         }
 
         result = await _personalize(user_id=user_id, onboarding_data=onboarding_data)
@@ -786,6 +827,7 @@ class Mutation:
                     content=stored["content"],
                     based_on_outcome=stored.get("based_on_outcome"),
                     generated_at=stored["generated_at"],
+                    progress=stored.get("progress"),
                 )
         stored = await get_content(task_id)
         if stored:
@@ -795,6 +837,7 @@ class Mutation:
                 content=stored["content"],
                 based_on_outcome=stored.get("based_on_outcome"),
                 generated_at=stored.get("generated_at", ""),
+                progress=stored.get("progress"),
             )
         # Fallback empty shell
         from datetime import UTC, datetime
@@ -841,6 +884,19 @@ class Mutation:
         )
         return RecordOutcomeResult(outcome_id=outcome_id, recorded=True)
 
+    @strawberry.mutation(description="Persist per-block lesson progress for resume (Phase 5a — interactive lessons).")
+    async def update_lesson_progress(
+        self,
+        task_id: str,
+        progress: strawberry.scalars.JSON,
+        info: Info,
+    ) -> bool:
+        from apps.ai.services.study_content import save_lesson_progress
+        require_user(info)  # auth gate; progress is task-scoped, no further check needed
+        if not isinstance(progress, dict):
+            return False
+        return await save_lesson_progress(task_id, progress)
+
     # ─── Quick Capture ────────────────────────────────────────────────────────
 
     @strawberry.mutation(description="Quick-capture a thought — AI classifies and routes it")
@@ -882,6 +938,39 @@ class Mutation:
             duration_ms=duration_ms,
         )
         return RecordInteractionResult(event_id=event_id, recorded=True)
+
+    @strawberry.mutation(
+        description="Batch-record user interaction events. Same semantics as trackInteraction "
+                    "but accepts up to 50 events in one round-trip — used by the client-side "
+                    "telemetry buffer."
+    )
+    async def track_interactions(
+        self,
+        info: Info,
+        events: list[InteractionEventInput],
+    ) -> RecordInteractionResult:
+        from apps.ai.services.interactions import record_interaction
+        user_id = require_user(info).user_id
+
+        capped = events[:50]
+        recorded = 0
+        last_id: str | None = None
+        for ev in capped:
+            try:
+                last_id = await record_interaction(
+                    user_id=user_id,
+                    event_type=ev.event_type,
+                    target_id=ev.target_id,
+                    target_type=ev.target_type,
+                    workspace_id=ev.workspace_id,
+                    source="user",
+                    duration_ms=ev.duration_ms,
+                )
+                recorded += 1
+            except Exception as exc:
+                logger_mutation = __import__("logging").getLogger(__name__)
+                logger_mutation.warning("track_interactions: skipped event due to %s", exc)
+        return RecordInteractionResult(event_id=last_id or "", recorded=recorded > 0)
 
     @strawberry.mutation(description="Apply a pending AgentAction immediately (graph mutation actions)")
     async def apply_action(self, info: Info, action_id: str) -> ActionResult:
@@ -1063,6 +1152,99 @@ class Mutation:
             message=f"Respuesta registrada para goal {result.get('goal_id', '')}",
         )
 
+    @strawberry.mutation(
+        description=(
+            "Generate the next N adaptive tasks for an active plan. Reads "
+            "recent completed tasks + outcomes, then asks the LLM for tasks "
+            "that build on what worked. Used by the 'unlock next phase' "
+            "button and as a manual mentor trigger."
+        )
+    )
+    async def regenerate_next_tasks(
+        self,
+        info: Info,
+        plan_id: str,
+        n: int = 3,
+    ) -> ButtonActionResult:
+        from apps.ai.services.goal_engine import generate_next_tasks
+        user_id = require_user(info).user_id
+        try:
+            created = await generate_next_tasks(plan_id=plan_id, user_id=user_id, n=n)
+        except Exception as exc:
+            return ButtonActionResult(success=False, message=f"Error: {exc}")
+        if created == 0:
+            return ButtonActionResult(success=False, message="No se generaron tareas")
+        return ButtonActionResult(
+            success=True,
+            message=f"Generé {created} tareas nuevas",
+            navigate_to=f"/plans/{plan_id}",
+        )
+
+    @strawberry.mutation(
+        description=(
+            "Re-rank a plan's tasks for the authenticated user via the LLM "
+            "(Phase 5 plan organizer). Persists ``agent_order`` floats on each "
+            "task. Returns the new ordered list. Idempotent — re-running "
+            "produces the same ranking modulo LLM determinism."
+        )
+    )
+    async def organize_plan(
+        self,
+        info: Info,
+        plan_id: str,
+    ) -> list[OrganizedPlanTaskGQL]:
+        from apps.ai.services.plan_organizer import organize_plan_tasks
+        user_id = require_user(info).user_id
+        rows = await organize_plan_tasks(user_id, plan_id)
+        return [
+            OrganizedPlanTaskGQL(
+                task_id=r["task_id"],
+                task_title=r["task_title"],
+                task_type=r["task_type"],
+                status=r["status"],
+                estimated_hours=r["estimated_hours"],
+                phase=r["phase"],
+                reason=r["reason"],
+                agent_order=r["agent_order"],
+            )
+            for r in rows
+        ]
+
+    @strawberry.mutation(
+        description=(
+            "Execute a typed button action on an AgentAction. The button option "
+            "must declare an `action` (kind) and `payload` (JSON). Returns "
+            "a navigate_to hint when the UI should deep-link somewhere."
+        )
+    )
+    async def execute_action_button(
+        self,
+        info: Info,
+        action_id: str,
+        kind: str,
+        payload: str = "{}",
+    ) -> ButtonActionResult:
+        import json as _json
+        from apps.ai.services.agent_actions import execute_button_action
+
+        user_id = require_user(info).user_id
+        try:
+            payload_dict = _json.loads(payload) if payload else {}
+        except _json.JSONDecodeError:
+            return ButtonActionResult(success=False, message="Payload JSON inválido")
+
+        result = await execute_button_action(
+            action_id=action_id,
+            user_id=user_id,
+            kind=kind,
+            payload=payload_dict,
+        )
+        return ButtonActionResult(
+            success=result.success,
+            message=result.message,
+            navigate_to=result.navigate_to,
+        )
+
     # ─── Scheduling ───────────────────────────────────────────────────────────
 
     @strawberry.mutation(description="Schedule a future event (study session, focus block, reminder, check-in)")
@@ -1113,6 +1295,95 @@ class Mutation:
         user_id = require_user(info).user_id
         ok = await scheduler.cancel_event(event_id, user_id)
         return DeleteResult(success=ok, deleted_id=event_id if ok else None)
+
+    @strawberry.mutation(
+        description="Generate a fully timeboxed learning schedule for a goal — turns its "
+        "ActionPlan tasks into dated calendar blocks (study / focus / review / quiz / "
+        "check-ins) at the user's energy-peak hour, spaced across the deadline window. "
+        "By default replaces the goal's previous schedule."
+    )
+    async def generate_learning_schedule(
+        self,
+        info: Info,
+        goal_id: str,
+        hours_per_week: Optional[float] = None,
+        deadline_iso: Optional[str] = None,
+        start_iso: Optional[str] = None,
+        replace_existing: bool = True,
+    ) -> LearningScheduleResultGQL:
+        import json as _json
+        from apps.ai.services import learning_agent
+        user_id = require_user(info).user_id
+        result = await learning_agent.generate_learning_schedule(
+            user_id,
+            goal_id,
+            hours_per_week=hours_per_week,
+            deadline_iso=deadline_iso,
+            start_iso=start_iso,
+            replace_existing=replace_existing,
+        )
+        events_gql = [
+            ScheduledEventGQL(
+                id=e["id"], user_id=e["user_id"], kind=e["kind"], title=e["title"],
+                description=e["description"], scheduled_at=e["scheduled_at"],
+                duration_minutes=e["duration_minutes"],
+                reminder_minutes_before=e["reminder_minutes_before"],
+                status=e["status"], created_by=e["created_by"],
+                related_target_id=e["related_target_id"],
+                snoozed_count=int(e["snoozed_count"] or 0),
+                channels=e.get("channels", []),
+                delivered_via=_json.dumps(e.get("delivered_via", {}), ensure_ascii=False),
+                created_at=e["created_at"], updated_at=e["updated_at"],
+                delivered_at=e["delivered_at"],
+            )
+            for e in result["events"]
+        ]
+        return LearningScheduleResultGQL(
+            goal_id=result["goal_id"],
+            plan_id=result["plan_id"],
+            blocks_created=result["blocks_created"],
+            check_ins_created=result["check_ins_created"],
+            cancelled_previous=result["cancelled_previous"],
+            first_block_at=result["first_block_at"],
+            last_block_at=result["last_block_at"],
+            events=events_gql,
+        )
+
+    @strawberry.mutation(
+        description="Move a scheduled event to a new absolute time (calendar drag-drop). "
+        "Optionally update the duration. Does NOT increment the snooze counter."
+    )
+    async def reschedule_event(
+        self,
+        info: Info,
+        event_id: str,
+        new_when_iso: str,
+        new_duration_minutes: Optional[int] = None,
+    ) -> Optional[ScheduledEventGQL]:
+        import json as _json
+        from apps.ai.services import scheduler
+        user_id = require_user(info).user_id
+        e = await scheduler.reschedule_event(
+            event_id,
+            user_id,
+            new_when_iso,
+            new_duration_minutes=new_duration_minutes,
+        )
+        if not e:
+            return None
+        return ScheduledEventGQL(
+            id=e["id"], user_id=e["user_id"], kind=e["kind"], title=e["title"],
+            description=e["description"], scheduled_at=e["scheduled_at"],
+            duration_minutes=e["duration_minutes"],
+            reminder_minutes_before=e["reminder_minutes_before"],
+            status=e["status"], created_by=e["created_by"],
+            related_target_id=e["related_target_id"],
+            snoozed_count=int(e["snoozed_count"] or 0),
+            channels=e.get("channels", []),
+            delivered_via=_json.dumps(e.get("delivered_via", {}), ensure_ascii=False),
+            created_at=e["created_at"], updated_at=e["updated_at"],
+            delivered_at=e["delivered_at"],
+        )
 
     @strawberry.mutation(description="Snooze a scheduled event by N minutes (default 15)")
     async def snooze_scheduled_event(

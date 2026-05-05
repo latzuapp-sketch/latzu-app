@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from core.db import run_query, run_write
@@ -33,8 +33,8 @@ logger = logging.getLogger(__name__)
 
 
 # ─── Worker-handled channels ──────────────────────────────────────────────────
-# "push" is intentionally excluded — only the in-process notification_poller
-# can emit Socket.IO. The worker handles everything else.
+# These are the active push-out channels. Every action is also visible in the
+# in-app bell when the user opens the app (no special channel needed for that).
 WORKER_CHANNELS = {"whatsapp", "email"}
 
 
@@ -197,12 +197,14 @@ async def _dispatch_one(action: dict[str, Any]) -> dict[str, str]:
 async def tick(limit: int = 100) -> dict[str, Any]:
     """One pass: claim + dispatch all due actions for worker-handled channels.
 
+    Also runs `learning_agent.prefetch_upcoming_content` so quiz / lesson /
+    flashcard material is generated *before* the user reaches the block.
+    Both phases are best-effort: a prefetch failure does not abort dispatch.
+
     Returns a summary dict for logging.
     """
     started_at = _now_iso()
     actions = await _fetch_due_actions(limit=limit)
-    if not actions:
-        return {"started_at": started_at, "processed": 0, "results": []}
 
     results: list[dict[str, Any]] = []
     for action in actions:
@@ -213,13 +215,30 @@ async def tick(limit: int = 100) -> dict[str, Any]:
             logger.exception("Cron dispatch failed for action %s", action.get("id"))
             results.append({"id": action.get("id"), "error": str(exc)})
 
+    # Content-on-the-go prefetch (T-30 min lookahead). Wrapped so a study_content
+    # outage never breaks notification delivery.
+    prefetch_summary: dict[str, Any] = {"prefetched": 0, "skipped": 0, "errors": 0}
+    try:
+        from apps.ai.services.learning_agent import prefetch_upcoming_content
+        prefetch_summary = await prefetch_upcoming_content()
+    except Exception as exc:
+        logger.warning("Prefetch tick failed: %s", exc)
+        prefetch_summary = {"prefetched": 0, "skipped": 0, "errors": 1, "error": str(exc)}
+
     summary = {
         "started_at": started_at,
         "finished_at": _now_iso(),
         "processed": len(actions),
         "results": results,
+        "prefetch": prefetch_summary,
     }
-    logger.info("Cron dispatcher: %d actions processed", len(actions))
+    logger.info(
+        "Cron dispatcher: %d actions processed, prefetch %s/%s/%s",
+        len(actions),
+        prefetch_summary.get("prefetched"),
+        prefetch_summary.get("skipped"),
+        prefetch_summary.get("errors"),
+    )
     return summary
 
 
@@ -272,4 +291,127 @@ async def nightly_reflection(window_days: int = 14, limit: int = 200) -> dict[st
         "failures": failures,
     }
     logger.info("Nightly reflection complete: %s", summary)
+    return summary
+
+
+# ─── Periodic node classification ────────────────────────────────────────────
+
+async def classify_nodes(limit: int = 80) -> dict[str, Any]:
+    """One pass: classify a batch of un-tagged or stale-version KnowledgeNodes.
+
+    Designed to run frequently (e.g. every 30 min) — each call processes up to
+    `limit` nodes globally so the cost is bounded. Re-classifies everything
+    automatically whenever `CLASSIFIER_VERSION` is bumped.
+    """
+    # Lazy import — pulls in LLM deps.
+    from apps.ai.services.node_classifier import classify_pending
+    return await classify_pending(user_id=None, limit=limit)
+
+
+# ─── Mentor pulse — proactive nudges per goal ────────────────────────────────
+
+async def mentor_pulse(
+    stale_hours: int = 48,
+    user_limit: int = 50,
+) -> dict[str, Any]:
+    """For each user with active goals, queue a contextual nudge per goal that
+    has gone stale (no AgentAction in `stale_hours` hours, no pending signal
+    waiting on the user).
+
+    Designed to run every few hours via Cloud Scheduler. Each pulse is bounded
+    (one signal per stale goal per pulse) so the cost stays predictable even
+    as the user base grows.
+    """
+    started_at = _now_iso()
+    cutoff = (datetime.now(UTC) - timedelta(hours=stale_hours)).isoformat()
+
+    # Find users with at least one active/clear goal that hasn't been nudged
+    # recently. We do the per-goal analysis in Python so the LLM call only
+    # fires when there's actually something to say.
+    rows = await run_query(
+        """
+        MATCH (g:GoalNode)
+        WHERE g.status IN ['clarifying', 'clear', 'active']
+        WITH g.user_id AS user_id, collect(g) AS goals
+        RETURN user_id, goals
+        LIMIT $limit
+        """,
+        {"limit": user_limit},
+    )
+
+    if not rows:
+        return {"started_at": started_at, "users": 0, "pulses": 0}
+
+    # Lazy imports — heavy LLM deps.
+    from apps.ai.services.goal_engine import compose_pulse_for_goal
+
+    pulses_sent = 0
+    pulses_skipped = 0
+    failures = 0
+    users_processed = 0
+
+    for row in rows:
+        user_id = row.get("user_id")
+        if not user_id:
+            continue
+        users_processed += 1
+
+        for raw_goal in row.get("goals") or []:
+            goal = dict(raw_goal)
+            goal_id = goal.get("id")
+            if not goal_id:
+                continue
+
+            # Has this goal been nudged recently? Skip if there's any AgentAction
+            # for this user related to this goal in the cutoff window.
+            recent = await run_query(
+                """
+                MATCH (a:AgentAction {user_id: $uid})
+                WHERE a.created_at >= $cutoff
+                  AND (
+                    (a.payload IS NOT NULL AND a.payload CONTAINS $gid)
+                    OR (a.related_node_ids IS NOT NULL AND a.related_node_ids CONTAINS $gid)
+                  )
+                RETURN count(a) AS n
+                """,
+                {"uid": user_id, "gid": goal_id, "cutoff": cutoff},
+            )
+            if recent and recent[0].get("n", 0) > 0:
+                pulses_skipped += 1
+                continue
+
+            # Skip if there's a pending signal already waiting on the user
+            pending = await run_query(
+                """
+                MATCH (a:AgentAction {user_id: $uid, status: 'pending'})
+                WHERE a.requires_response = true
+                  AND a.payload CONTAINS $gid
+                RETURN count(a) AS n
+                """,
+                {"uid": user_id, "gid": goal_id},
+            )
+            if pending and pending[0].get("n", 0) > 0:
+                pulses_skipped += 1
+                continue
+
+            try:
+                ok = await compose_pulse_for_goal(user_id=user_id, goal=goal)
+                if ok:
+                    pulses_sent += 1
+                else:
+                    pulses_skipped += 1
+            except Exception as exc:
+                logger.warning("mentor_pulse failed for goal %s: %s", goal_id, exc)
+                failures += 1
+
+    summary = {
+        "started_at": started_at,
+        "finished_at": _now_iso(),
+        "users": users_processed,
+        "pulses": pulses_sent,
+        "skipped": pulses_skipped,
+        "failures": failures,
+        "stale_hours": stale_hours,
+    }
+    logger.info("Mentor pulse: %s", summary)
     return summary
