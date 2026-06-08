@@ -247,3 +247,4 @@ latzu/
 # latzu
 # latzu
 # latzu
+# latzu
