@@ -13,6 +13,8 @@ venv/
 .env.local
 !.env.template
 
+google-cloud-cli-linux-x86_64.tar.gz
+google-cloud-sdk/
 # Editors / OS
 .DS_Store
 .idea/
@@ -22,3 +24,4 @@ venv/
 dist/
 build/
 *.log
+.vercel
