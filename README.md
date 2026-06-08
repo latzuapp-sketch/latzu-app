@@ -243,3 +243,4 @@ latzu/
 - **Vertex AI:** Set `VERTEX_AI_PROJECT` and `VERTEX_AI_LOCATION` instead of `GEMINI_API_KEY`
 # latzu-app
 # latzu-app
+# latzu
