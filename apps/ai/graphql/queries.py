@@ -7,6 +7,7 @@ from typing import Optional
 import strawberry
 
 from apps.ai.graphql.types import (
+    ActionPlanDetailGQL,
     AgentActionGQL,
     ChatMessageGQL,
     ChatSessionGQL,
@@ -30,6 +31,8 @@ from apps.ai.graphql.types import (
     LibraryBookGQL,
     LifeAreaGQL,
     PlanHealthGQL,
+    PlanMilestoneGQL,
+    PlanVariablesGQL,
     RecommendationGQL,
     ScheduledEventGQL,
     SearchResultItemGQL,
@@ -1000,6 +1003,48 @@ class Query:
         ]
 
     # ─── Planning Intelligence ──────────────────────────────────────────────
+
+    @strawberry.field(
+        description=(
+            "Full detail view of an ActionPlan: plain-text rendering of the "
+            "plan + LLM-extracted variables (deadline, weekly hours, milestones, "
+            "blockers, success criteria, key concepts). Variables are cached "
+            "and re-extracted only when the plan text changes."
+        )
+    )
+    async def plan(self, plan_id: str, user_id: str) -> Optional[ActionPlanDetailGQL]:
+        from apps.ai.services.plan_detail import get_plan_detail
+        detail = await get_plan_detail(plan_id, user_id)
+        if not detail:
+            return None
+        v = detail["variables"]
+        return ActionPlanDetailGQL(
+            id=detail["id"],
+            title=detail["title"],
+            status=detail.get("status", ""),
+            goal_id=detail.get("goal_id", ""),
+            plain_text=detail["plain_text"],
+            text_hash=detail["text_hash"],
+            variables=PlanVariablesGQL(
+                deadline=v.get("deadline", ""),
+                weekly_hours=v.get("weekly_hours"),
+                total_hours_estimated=v.get("total_hours_estimated"),
+                milestones=[
+                    PlanMilestoneGQL(
+                        title=m.get("title", ""),
+                        target_date=m.get("target_date", ""),
+                        description=m.get("description", ""),
+                    )
+                    for m in v.get("milestones", [])
+                ],
+                blockers=v.get("blockers", []),
+                success_criteria=v.get("success_criteria", []),
+                key_concepts=v.get("key_concepts", []),
+            ),
+            extracted_at=detail.get("extracted_at"),
+            created_at=detail.get("created_at"),
+            updated_at=detail.get("updated_at"),
+        )
 
     @strawberry.field(description="Get cached health metrics for a specific plan (computes fresh if no cache)")
     async def plan_health(self, plan_id: str) -> Optional[PlanHealthGQL]:

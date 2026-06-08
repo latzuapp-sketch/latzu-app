@@ -593,6 +593,45 @@ class WorkspaceOrganizeResultGQL:
 # ─── Planning Intelligence types ──────────────────────────────────────────────
 
 @strawberry.type
+class PlanMilestoneGQL:
+    """A milestone extracted from the plan text by the LLM."""
+    title: str
+    target_date: str = ""
+    description: str = ""
+
+
+@strawberry.type
+class PlanVariablesGQL:
+    """Structured variables extracted from an ActionPlan's plain text by the LLM.
+
+    Cached on the node and re-extracted when the text hash changes or the
+    cache is older than ``plan_detail.CACHE_TTL_HOURS``.
+    """
+    deadline: str = ""
+    weekly_hours: Optional[float] = None
+    total_hours_estimated: Optional[float] = None
+    milestones: list[PlanMilestoneGQL] = strawberry.field(default_factory=list)
+    blockers: list[str] = strawberry.field(default_factory=list)
+    success_criteria: list[str] = strawberry.field(default_factory=list)
+    key_concepts: list[str] = strawberry.field(default_factory=list)
+
+
+@strawberry.type
+class ActionPlanDetailGQL:
+    """Full detail view of an ActionPlan: plain-text rendering + extracted variables."""
+    id: str
+    title: str
+    status: str = ""
+    goal_id: str = ""
+    plain_text: str = ""
+    text_hash: str = ""
+    variables: PlanVariablesGQL = strawberry.field(default_factory=PlanVariablesGQL)
+    extracted_at: Optional[str] = None
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
+
+
+@strawberry.type
 class PlanHealthGQL:
     """Health snapshot for an ActionPlan — computed deterministically from task data."""
     plan_id: str

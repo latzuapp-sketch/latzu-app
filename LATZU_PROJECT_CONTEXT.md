@@ -4,6 +4,57 @@
 > Update it whenever a feature changes state. Read it at the start of every session.
 > Last updated: 2026-05-05
 
+## 0aa. Fase A — Detalle de plan + variables extraídas (2026-05-05)
+
+Primera fase del build "tasks ↔ notebooks ↔ plans" (design doc:
+`docs/plans/2026-05-05-tasks-notebooks-plans-brilliant.md`). Da al usuario una
+vista lectura del plan completo + un panel lateral con variables que el LLM
+extrae automáticamente del texto.
+
+**Backend** — `apps/ai/services/plan_detail.py` nuevo:
+  • `get_plan_detail(plan_id, user_id)` — lee el ActionPlan + sus
+    PlanningTasks (filtradas por `properties.planId`), arma un texto plano
+    markdown agrupado por fase, y devuelve variables extraídas. Cache en
+    `properties.extracted_variables` + `text_hash` + `extracted_at`. TTL 24h
+    o re-extracción si cambió el hash. Fallback a `_empty_variables()` en
+    error LLM (nunca revienta el read).
+  • Schema de variables: `deadline`, `weekly_hours`, `total_hours_estimated`,
+    `milestones[{title, target_date, description}]`, `blockers[]`,
+    `success_criteria[]`, `key_concepts[]`. `_normalize_variables` cap en 10
+    items por lista, longitudes recortadas, drop de claves desconocidas.
+  • LLM via `llm.generate_json(temperature=0.2)`. Texto recortado a 12k chars.
+
+**GraphQL** — `apps/ai/graphql/types.py`:
+  • `PlanMilestoneGQL`, `PlanVariablesGQL`, `ActionPlanDetailGQL`.
+  • Query `plan(planId, userId): ActionPlanDetailGQL?` en `queries.py`.
+
+**Frontend**
+  • `latzu-platform/src/graphql/types.ts` — interfaces `PlanMilestone`,
+    `PlanVariables`, `ActionPlanDetail`.
+  • `latzu-platform/src/graphql/ai/operations.ts` — `GET_PLAN_DETAIL`.
+  • `latzu-platform/src/hooks/usePlanDetail.ts` — hook nuevo.
+  • `latzu-platform/src/app/(dashboard)/brain/plans/[id]/page.tsx` —
+    layout 2 columnas (3:2). Izquierda: markdown con `react-markdown` +
+    `remark-gfm`. Derecha: `PlanVariablesPanel` con secciones
+    (deadline, horas, hitos, conceptos clave, criterios, bloqueos) usando
+    iconos lucide.
+  • `brain/plans/page.tsx` — el título de cada plan ahora es un botón que
+    lleva a `/brain/plans/<id>`.
+
+**Tests** — `tests/apps/ai/test_plan_detail.py` (25 tests):
+normalización, render del texto, hash, cache fresh/stale/missing,
+get_plan_detail con LLM mockeado, fallback a empty en error, scoping por
+`planId`. Suite completa: **360 passing, 9 skipped**. TypeScript clean.
+
+**Pendientes para fases B-E** (mismo design doc):
+  - B: chips Plan/Lección en task detail.
+  - C: Notebook backbone (sources + chat con citas).
+  - D: artifacts del notebook (resumen, FAQ, audio Gemini Flash Live).
+  - E: lecciones tipo Brilliant (drag-drop, sliders, animaciones Framer
+    Motion).
+
+---
+
 ## 0z. Fix: scheduled-event buttons returned "Missing goal context" (2026-05-05)
 
 `scheduler.schedule_event` was creating `:AgentAction { type: 'scheduled_event' }`
