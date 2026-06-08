@@ -245,3 +245,4 @@ latzu/
 # latzu-app
 # latzu
 # latzu
+# latzu
